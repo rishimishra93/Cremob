@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}cremob{% endblock %}</title>
+  <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"400","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="https://unpkg.com/htmx.org@2.0.4" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="topbar-left">
+        <a class="brand" href="/deals">cremob</a>
+        {% if user %}
+        <nav class="nav" aria-label="Main navigation">
+          <a class="nav-link" href="/deals">Deals</a>
+          <a class="nav-link" href="/deals/new">New deal</a>
+        </nav>
+        {% endif %}
+      </div>
+      {% if user %}
+      <div class="topbar-actions">
+        <span class="user-label">{{ user.display_name }}</span>
+        <form method="post" action="/logout">
+          <button type="submit" class="btn btn-ghost btn-sm">Log out</button>
+        </form>
+      </div>
+      {% endif %}
+    </div>
+  </header>
+
+  <main class="container page-content">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

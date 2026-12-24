@@ -1,0 +1,84 @@
+<div class="filter-bar" role="group" aria-label="Filter deals by status">
+  <a
+    href="/deals"
+    hx-get="/deals"
+    hx-target="#deals-section"
+    hx-push-url="true"
+    class="filter-chip {% if not active_status %}is-active{% endif %}"
+  >All</a>
+  {% for value, label in status_options %}
+  <a
+    href="/deals?status={{ value }}"
+    hx-get="/deals?status={{ value }}"
+    hx-target="#deals-section"
+    hx-push-url="true"
+    class="filter-chip {% if active_status == value %}is-active{% endif %}"
+  >{{ label }}</a>
+  {% endfor %}
+</div>
+
+<section class="card card-flush">
+  {% if error %}
+  <p class="alert alert-error" role="alert">{{ error }}</p>
+  {% endif %}
+
+  {% if deals %}
+  <div class="table-wrap">
+    <table class="deals-table">
+      <thead>
+        <tr>
+          <th scope="col">Brand</th>
+          <th scope="col">Platforms</th>
+          <th scope="col">Status</th>
+          <th scope="col">Next deadline</th>
+          <th scope="col" class="num">Amount</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for deal in deals %}
+        <tr>
+          <td>
+            <a class="deal-link" href="/deals/{{ deal.id }}">{{ deal.brand_name }}</a>
+            <div class="cell-sub">{{ deal.next_action }}</div>
+          </td>
+          <td>
+            <div class="chip-row">
+              {% for p in deal.platforms %}
+              <span class="platform-chip platform-{{ p.platform }}">{{ p.platform }}</span>
+              {% endfor %}
+            </div>
+          </td>
+          <td>
+            {% if deal.payment_status == "paid" %}
+            <span class="status-badge status-paid">Paid</span>
+            {% else %}
+            <span class="status-badge status-{{ deal.status }}">{{ deal.status_label }}</span>
+            {% endif %}
+            <div class="cell-sub">Step {{ deal.step_number }} of 7</div>
+          </td>
+          <td>
+            {% if deal.next_deadline %}
+            <span>{{ deal.next_deadline }}</span>
+            <div class="cell-sub">{{ deal.next_deadline_label }}</div>
+            {% else %}
+            <span class="muted-inline">—</span>
+            {% endif %}
+          </td>
+          <td class="num amount-cell">{{ deal.formatted_amount }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty-state">
+    {% if active_status %}
+    <p>No deals match this status.</p>
+    <a class="btn btn-ghost" href="/deals" hx-get="/deals" hx-target="#deals-section" hx-push-url="true">Clear filter</a>
+    {% else %}
+    <p>No brand deals yet. Create your first deal card to track it from agreement to payment.</p>
+    <a class="btn btn-primary" href="/deals/new">Create first deal</a>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>

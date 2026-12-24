@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Brand Deals — cremob{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>Brand Deals</h1>
+    <p class="muted">One deal card from agreement to payment.</p>
+  </div>
+  <a class="btn btn-primary" href="/deals/new">+ New deal</a>
+</div>
+
+<div id="deals-section">
+  {% include "partials/deals_table.html" %}
+</div>
+{% endblock %}

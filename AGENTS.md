@@ -1,0 +1,188 @@
+# AGENTS.md — cremob (Phase 1: Brand Deals)
+
+Context file for AI agents and developers working on **cremob**. Keep this file updated as steps are completed.
+
+## Project Overview
+
+**cremob** is a web app for content creators with large audiences on **YouTube**, **Instagram**, and **TikTok**.
+**Phase 1** covers **ONLY the brand deals section**: one deal card carries a brand deal from agreement to payment.
+
+### In Scope (Phase 1)
+1. **Create deal**: brand name, platforms (`youtube`, `instagram`, `tiktok`), amount, currency (default `INR`).
+2. **Set deadlines**: draft due date, feedback due date, posting due date.
+3. **Add links & promo codes**: per-platform brand destination URL (turned into an in-app redirect link `/r/{short_code}` with UTM parameters) and promo code.
+4. **Draft sent to brand**: logged manually by the creator.
+5. **Approved?**:
+   - **Yes** → `approved` (ready to post).
+   - **No** → `revision_needed` (loops back to step 4; event logged with optional note).
+6. **Posted on each platform**: save live post URLs. Deal moves to `posted` once every platform on the deal has a live post URL.
+7. **Manual tracking metrics (optional, diagram step 7)**: clicks are counted automatically by `/r/{short_code}`; `views` and `retention_pct` are entered by hand on each platform.
+8. **Sent for payment (diagram step 9)**: track `payment_status` (`not_sent` → `sent` → `paid`) on the deal card.
+
+### Explicitly Out of Scope (Do NOT Build in Phase 1)
+- Manager role or multi-role permissions (only keep `user_id` on `deals` for future extensibility)
+- Public signup or `/setup` HTTP route
+- Editor approval loop
+- Performance dashboard / charts / analytics
+- Social platform APIs (YouTube/Instagram/TikTok)
+- AI contract reading
+- Contract file storage
+- Automated PDF report (diagram step 8)
+- Payment reminders
+- Deal rate tracker
+
+## Tech Stack
+- **Backend**: FastAPI (Python)
+- **Database**: SQLite (`cremob.db`) with SQLAlchemy 2.x
+- **UI**: Jinja2 templates + HTMX served by FastAPI (no separate frontend framework in Phase 1)
+- **Auth**: Signed HTTP-only session cookie (`SessionMiddleware` / `itsdangerous`) + `bcrypt` password hashing. Works for Jinja2/HTMX now and React/Next.js later via `credentials: "include"`.
+- **Creator Account**: Created exclusively via a CLI script (`python -m scripts.create_creator`) that prompts for the password using `getpass.getpass()` and stores only the hash. **Never add a `/setup` route.**
+- **Default Currency**: `INR` (supports 3-letter ISO currency codes such as `INR`, `USD`, `EUR`).
+
+## Architecture Rules (Strict)
+The app must be easy to migrate to React or Next.js later:
+1. **All business logic lives in `app/services/`** (`auth_service.py`, `deal_service.py`, `tracking_service.py`).
+2. **HTML/HTMX routes (`app/routes/pages.py`) must be thin** — parse form input, call a service function, render a template/partial or redirect. No DB queries or business rules in routes.
+3. **Never put business logic inside Jinja2 templates** — only display values and computed fields returned by services.
+4. **Every service function has a matching JSON API route (`app/routes/api.py`)** from day one so a future React/Next.js frontend can plug in without changing services.
+5. **Keep code simple and readable** — the owner knows basic Python and FastAPI. Avoid unnecessary abstractions, repositories, or complex class hierarchies.
+
+## Data Model (4 Tables)
+
+### `users`
+- `id`: Integer PK
+- `email`: String (unique, not null, indexed)
+- `password_hash`: String (not null)
+- `display_name`: String (not null)
+- `created_at`: DateTime (UTC, not null)
+
+### `deals`
+- `id`: Integer PK
+- `user_id`: Integer FK → `users.id` (not null)
+- `brand_name`: String (not null)
+- `amount`: Numeric(12, 2) (not null)
+- `currency`: String(3) (not null, default `"INR"`)
+- `status`: String (not null, default `"created"`)
+  - Valid values: `created`, `deadlines_set`, `links_ready`, `draft_sent`, `revision_needed`, `approved`, `posted`, `payment_sent`
+- `draft_due_date`: Date (nullable)
+- `feedback_due_date`: Date (nullable)
+- `posting_due_date`: Date (nullable)
+- `payment_status`: String (not null, default `"not_sent"`)
+  - Valid values: `not_sent`, `sent`, `paid`
+- `notes`: Text (nullable)
+- `created_at`: DateTime (UTC, not null)
+- `updated_at`: DateTime (UTC, not null)
+
+### `deal_platforms`
+- `id`: Integer PK
+- `deal_id`: Integer FK → `deals.id` (not null, cascade delete)
+- `platform`: String (not null — `youtube`, `instagram`, `tiktok`)
+- Unique constraint: `(deal_id, platform)`
+- `destination_url`: String (nullable) — brand's original URL
+- `short_code`: String (unique, nullable, indexed) — used by `/r/{short_code}`
+- `promo_code`: String (nullable)
+- `click_count`: Integer (not null, default `0`) — incremented by redirect link
+- `live_post_url`: String (nullable) — filled at step 6
+- `posted_at`: DateTime (UTC, nullable)
+- `views`: Integer (nullable) — entered manually
+- `retention_pct`: Float (nullable) — entered manually (e.g. `42.5` for 42.5%)
+
+### `draft_events`
+- `id`: Integer PK
+- `deal_id`: Integer FK → `deals.id` (not null, cascade delete)
+- `event_type`: String (not null — `sent`, `approved`, `revision_requested`)
+- `note`: Text (nullable)
+- `created_at`: DateTime (UTC, not null)
+
+## Service Functions & Route Contract
+
+| Service Function | Module | JSON API Route | HTML / HTMX Route |
+|---|---|---|---|
+| `authenticate_user` | `auth_service` | `POST /api/auth/login` | `POST /login` |
+| `get_user_by_id` | `auth_service` | `GET /api/auth/me` | Dependency guard |
+| `register_creator` | `auth_service` | *(CLI script only — no HTTP route)* | *(none)* |
+| `list_deals` | `deal_service` | `GET /api/deals` | `GET /deals` |
+| `create_deal` | `deal_service` | `POST /api/deals` | `POST /deals` |
+| `get_deal` | `deal_service` | `GET /api/deals/{id}` | `GET /deals/{id}` |
+| `set_deal_deadlines` | `deal_service` | `PATCH /api/deals/{id}/deadlines` | `POST /deals/{id}/deadlines` |
+| `set_platform_link_and_code` | `deal_service` | `PATCH /api/deals/{id}/platforms/{platform_id}/tracking` | `POST /deals/{id}/platforms/{platform_id}/tracking` |
+| `log_draft_sent` | `deal_service` | `POST /api/deals/{id}/draft/send` | `POST /deals/{id}/draft/send` |
+| `log_draft_decision` | `deal_service` | `POST /api/deals/{id}/draft/decision` | `POST /deals/{id}/draft/decision` |
+| `save_live_post_url` | `deal_service` | `PATCH /api/deals/{id}/platforms/{platform_id}/post` | `POST /deals/{id}/platforms/{platform_id}/post` |
+| `update_manual_metrics` | `deal_service` | `PATCH /api/deals/{id}/platforms/{platform_id}/metrics` | `POST /deals/{id}/platforms/{platform_id}/metrics` |
+| `update_payment_status` | `deal_service` | `PATCH /api/deals/{id}/payment` | `POST /deals/{id}/payment` |
+| `move_deal_to_next_step` | `deal_service` | `POST /api/deals/{id}/next` | `POST /deals/{id}/next` |
+| `count_link_click` | `tracking_service` | `GET /api/tracking/{short_code}` | `GET /r/{short_code}` (307 redirect) |
+
+### Tracking Redirect Rules
+Visiting `GET /r/{short_code}` calls `count_link_click(db, short_code)`, which:
+1. Looks up `DealPlatform` by `short_code`.
+2. Increments `click_count` by 1 and commits.
+3. Appends UTM params to `destination_url` (preserving any existing query params):
+   - `utm_source=<platform>`
+   - `utm_medium=influencer`
+   - `utm_campaign=cremob_<deal_id>_<brand_slug>`
+4. Redirects (HTTP 307) to the resulting URL.
+
+## Pages (Phase 1)
+1. **Login** (`/login`)
+2. **Deals list** (`/deals`) — shows brand, platforms, status, next deadline, and amount
+3. **New deal form** (`/deals/new`) — brand, platforms, amount, currency (default `INR`)
+4. **Deal card page** (`/deals/{id}`) — shows current step, next action, deadlines, platform links/codes/redirects, draft history & approval loop, live post URLs, manual views/retention, and payment status
+
+## Folder Structure
+```text
+d:\Cremob\
+├── AGENTS.md
+├── app/
+│   ├── __init__.py
+│   ├── main.py              # FastAPI app, middleware, routers, startup DB init
+│   ├── config.py            # Simple settings loaded from env vars with defaults
+│   ├── database.py          # SQLAlchemy engine, SessionLocal, Base, get_db()
+│   ├── models.py            # User, Deal, DealPlatform, DraftEvent
+│   ├── schemas.py           # Pydantic schemas for JSON API
+│   ├── dependencies.py      # Auth guards (HTML redirect vs JSON 401)
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── auth_service.py
+│   │   ├── deal_service.py
+│   │   └── tracking_service.py
+│   ├── routes/
+│   │   ├── __init__.py
+│   │   ├── api.py
+│   │   ├── pages.py
+│   │   └── redirect.py
+│   ├── templates/
+│   │   ├── base.html
+│   │   ├── login.html
+│   │   ├── deals_list.html
+│   │   ├── deal_new.html
+│   │   ├── deal_detail.html
+│   │   └── partials/
+│   └── static/
+│       └── style.css
+├── scripts/
+│   ├── __init__.py
+│   └── create_creator.py    # CLI script (hidden password prompt, hash only)
+├── tests/
+│   └── test_deals.py
+├── requirements.txt
+├── .env.example
+├── .gitignore
+└── cremob.db                # Created automatically on startup (gitignored)
+```
+
+## Build Order & Progress
+- [x] **Step 1**: Project setup, config, SQLite database & SQLAlchemy models (`requirements.txt`, `config.py`, `database.py`, `models.py`, minimal `main.py` with `/health`)
+- [x] **Step 2**: Creator auth (`auth_service.py`, `scripts/create_creator.py`, `dependencies.py`, `/api/auth/*`, `/login`, `/logout` — no `/setup` route)
+- [x] **Step 3**: Core deal & tracking services + JSON API + redirect route (`schemas.py`, `deal_service.py`, `tracking_service.py`, `routes/api.py`, `routes/redirect.py`)
+- [x] **Step 4**: Base layout, Deals list & New deal form (`base.html`, `style.css`, `deals_list.html`, `deal_new.html`, thin `routes/pages.py`)
+- [x] **Step 5**: Deal card page & HTMX step-by-step workflow (`deal_detail.html` + `partials/`)
+- [x] **Step 6**: Automated smoke tests (`tests/test_deals.py`) & end-to-end verification
+
+## Conventions
+- Platform environment: Windows (`PowerShell`).
+- Use UTC timezone-aware datetimes (`datetime.now(timezone.utc)`).
+- Validate URLs (allow `http://` and `https://` only) before storing `destination_url` or `live_post_url`.
+- Never log, print, or store plaintext passwords or `SECRET_KEY` values in git.
+- Keep commits/changes scoped to the current build step and tell the user how to run and test each step before moving on.

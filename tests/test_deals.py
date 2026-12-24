@@ -1,0 +1,295 @@
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+
+from app import models  # noqa: F401
+from app.database import Base, get_db
+from app.main import app
+from app.services.auth_service import register_creator
+
+
+@pytest.fixture()
+def test_env(tmp_path):
+    """Create a fresh isolated SQLite DB for every test so cremob.db is never touched."""
+    db_file = tmp_path / "test_cremob.db"
+    engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_fk(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    def _override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+
+    with TestClient(app) as client:
+        yield client, TestingSessionLocal
+
+    app.dependency_overrides.clear()
+    engine.dispose()
+
+
+def _create_and_login(client: TestClient, session_factory, email="creator@example.com", password="password123", name="Rishi"):
+    db = session_factory()
+    try:
+        user = register_creator(db, email=email, password=password, display_name=name)
+    finally:
+        db.close()
+
+    resp = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert resp.status_code == 200
+    return user
+
+
+def test_no_setup_route_exists(test_env):
+    client, _ = test_env
+    assert client.get("/setup").status_code == 404
+    assert client.get("/api/auth/setup").status_code == 404
+
+
+def test_auth_login_me_and_logout(test_env):
+    client, session_factory = test_env
+    db = session_factory()
+    user = register_creator(db, "rishi@example.com", "strongpass99", "Rishi")
+    db.close()
+
+    # Password must be stored as a bcrypt hash, never plaintext.
+    assert user.password_hash.startswith("$2")
+    assert "strongpass99" not in user.password_hash
+
+    assert client.get("/api/auth/me").status_code == 401
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+    bad = client.post("/api/auth/login", json={"email": "rishi@example.com", "password": "wrong"})
+    assert bad.status_code == 401
+
+    ok = client.post("/api/auth/login", json={"email": "rishi@example.com", "password": "strongpass99"})
+    assert ok.status_code == 200
+    assert ok.json()["email"] == "rishi@example.com"
+    assert "httponly" in ok.headers.get("set-cookie", "").lower()
+
+    assert client.get("/api/auth/me").status_code == 200
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_user_isolation(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory, email="a@example.com", name="Creator A")
+    created = client.post(
+        "/api/deals",
+        json={"brand_name": "Secret Brand", "platforms": ["youtube"], "amount": 10000},
+    )
+    assert created.status_code == 201
+    deal_id = created.json()["id"]
+
+    client.post("/api/auth/logout")
+    _create_and_login(client, session_factory, email="b@example.com", name="Creator B")
+
+    assert client.get("/api/deals").json() == []
+    assert client.get(f"/api/deals/{deal_id}").status_code == 404
+
+
+def test_unknown_tracking_code_returns_404(test_env):
+    client, _ = test_env
+    assert client.get("/r/doesnotexist", follow_redirects=False).status_code == 404
+    assert client.get("/api/tracking/doesnotexist").status_code == 404
+
+
+def test_full_api_deal_lifecycle_and_revision_loop(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    # Step 1: Create deal (default currency INR)
+    res = client.post(
+        "/api/deals",
+        json={"brand_name": "Acme Corp", "platforms": ["youtube", "instagram"], "amount": 50000},
+    )
+    assert res.status_code == 201
+    deal = res.json()
+    deal_id = deal["id"]
+    yt_id = deal["platforms"][0]["id"]
+    ig_id = deal["platforms"][1]["id"]
+    assert deal["currency"] == "INR"
+    assert deal["status"] == "created"
+    assert deal["formatted_amount"] == "INR 50,000.00"
+
+    # Step 2: Deadlines validation & save
+    bad_dates = client.patch(
+        f"/api/deals/{deal_id}/deadlines",
+        json={"draft_due_date": "2026-12-30", "feedback_due_date": "2026-12-28"},
+    )
+    assert bad_dates.status_code == 400
+
+    dates = client.patch(
+        f"/api/deals/{deal_id}/deadlines",
+        json={
+            "draft_due_date": "2026-12-28",
+            "feedback_due_date": "2026-12-30",
+            "posting_due_date": "2027-01-05",
+        },
+    )
+    assert dates.status_code == 200
+    assert dates.json()["status"] == "deadlines_set"
+
+    # Step 3: Links & promo codes + redirect click tracking
+    bad_url = client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/tracking",
+        json={"destination_url": "javascript:alert(1)"},
+    )
+    assert bad_url.status_code == 400
+
+    yt_res = client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/tracking",
+        json={"destination_url": "https://acme.example/offer?ref=abc", "promo_code": "YT10"},
+    )
+    assert yt_res.status_code == 200
+    assert yt_res.json()["status"] == "deadlines_set"
+    yt_code = yt_res.json()["platforms"][0]["short_code"]
+    assert yt_code
+
+    ig_res = client.patch(
+        f"/api/deals/{deal_id}/platforms/{ig_id}/tracking",
+        json={"destination_url": "https://acme.example/ig", "promo_code": "IG10"},
+    )
+    assert ig_res.status_code == 200
+    assert ig_res.json()["status"] == "links_ready"
+
+    redirect_res = client.get(f"/r/{yt_code}", follow_redirects=False)
+    assert redirect_res.status_code == 307
+    query = parse_qs(urlsplit(redirect_res.headers["location"]).query)
+    assert query["ref"] == ["abc"]
+    assert query["utm_source"] == ["youtube"]
+    assert query["utm_medium"] == ["influencer"]
+    assert query["utm_campaign"] == [f"cremob_{deal_id}_acme_corp"]
+
+    api_click = client.get(f"/api/tracking/{yt_code}")
+    assert api_click.status_code == 200
+    assert api_click.json()["click_count"] == 2
+
+    # Steps 4 & 5: Draft sent -> revision requested -> resent -> approved
+    assert client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"}).json()["status"] == "draft_sent"
+    assert (
+        client.post(f"/api/deals/{deal_id}/draft/decision", json={"approved": False, "note": "trim intro"}).json()["status"]
+        == "revision_needed"
+    )
+    assert client.post(f"/api/deals/{deal_id}/next").json()["status"] == "draft_sent"
+    approved = client.post(
+        f"/api/deals/{deal_id}/draft/decision",
+        json={"approved": True, "note": "ready to publish"},
+    ).json()
+    assert approved["status"] == "approved"
+    assert len(approved["draft_events"]) == 4
+
+    # Payment cannot be sent before posting
+    assert client.patch(f"/api/deals/{deal_id}/payment", json={"payment_status": "sent"}).status_code == 400
+
+    # Step 6: Save live post URLs (only moves to 'posted' after all platforms)
+    first_post = client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/post",
+        json={"live_post_url": "https://youtube.com/watch?v=123"},
+    ).json()
+    assert first_post["status"] == "approved"
+
+    second_post = client.patch(
+        f"/api/deals/{deal_id}/platforms/{ig_id}/post",
+        json={"live_post_url": "https://instagram.com/p/123"},
+    ).json()
+    assert second_post["status"] == "posted"
+
+    # Optional manual metrics
+    bad_metrics = client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/metrics",
+        json={"views": 12000, "retention_pct": 120},
+    )
+    assert bad_metrics.status_code == 400
+
+    metrics = client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/metrics",
+        json={"views": 12000, "retention_pct": 48.5},
+    ).json()
+    assert metrics["platforms"][0]["views"] == 12000
+    assert metrics["platforms"][0]["retention_pct"] == 48.5
+
+    # Step 7 (diagram step 9): Payment status
+    sent = client.patch(f"/api/deals/{deal_id}/payment", json={"payment_status": "sent"}).json()
+    assert sent["status"] == "payment_sent"
+    assert sent["payment_status"] == "sent"
+
+    paid = client.post(f"/api/deals/{deal_id}/next").json()
+    assert paid["payment_status"] == "paid"
+    assert paid["status_label"] == "Paid"
+
+
+def test_htmx_pages_workflow(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+    hx = {"HX-Request": "true"}
+
+    new_form = client.get("/deals/new")
+    assert new_form.status_code == 200
+    assert 'value="INR"' in new_form.text
+
+    invalid_create = client.post("/deals", data={"brand_name": "Nike", "amount": "25000", "currency": "INR"})
+    assert invalid_create.status_code == 400
+    assert "Nike" in invalid_create.text
+    assert "Select at least one platform" in invalid_create.text
+
+    created = client.post(
+        "/deals",
+        data={"brand_name": "Nova Tech", "platforms": ["youtube"], "amount": "40000", "currency": "INR"},
+        follow_redirects=False,
+    )
+    assert created.status_code == 303
+    deal_url = created.headers["location"]
+
+    # HTMX status filter returns only partial HTML
+    filtered = client.get("/deals?status=created", headers=hx)
+    assert filtered.status_code == 200
+    assert "<html" not in filtered.text
+    assert "Nova Tech" in filtered.text
+
+    # HTMX validation error returns 400 partial with inline alert
+    bad_deadlines = client.post(
+        f"{deal_url}/deadlines",
+        data={"draft_due_date": "2026-12-30", "feedback_due_date": "2026-12-28"},
+        headers=hx,
+    )
+    assert bad_deadlines.status_code == 400
+    assert "<html" not in bad_deadlines.text
+    assert "cannot be earlier" in bad_deadlines.text
+
+    # Valid HTMX deadlines update returns 200 partial
+    ok_deadlines = client.post(
+        f"{deal_url}/deadlines",
+        data={"draft_due_date": "2026-12-28", "feedback_due_date": "2026-12-30", "posting_due_date": "2027-01-05"},
+        headers=hx,
+    )
+    assert ok_deadlines.status_code == 200
+    assert "Deadlines saved." in ok_deadlines.text
+    assert "Deadlines set" in ok_deadlines.text
+
+    # Non-HTMX submit redirects cleanly back to the deal card
+    plain = client.post(
+        f"{deal_url}/deadlines",
+        data={"draft_due_date": "2026-12-28", "feedback_due_date": "2026-12-30", "posting_due_date": "2027-01-06"},
+        follow_redirects=False,
+    )
+    assert plain.status_code == 303
+    assert plain.headers["location"] == deal_url

@@ -1,0 +1,402 @@
+<div id="deal-card-body" class="deal-card-stack">
+  <div class="page-header">
+    <div>
+      <div class="title-row">
+        <h1>{{ deal.brand_name }}</h1>
+        {% if deal.payment_status == "paid" %}
+        <span class="status-badge status-paid">Paid</span>
+        {% else %}
+        <span class="status-badge status-{{ deal.status }}">{{ deal.status_label }}</span>
+        {% endif %}
+      </div>
+      <div class="meta-row">
+        <span class="meta-amount">{{ deal.formatted_amount }}</span>
+        <span class="meta-dot">·</span>
+        <div class="chip-row">
+          {% for p in deal.platforms %}
+          <span class="platform-chip platform-{{ p.platform }}">{{ p.platform }}</span>
+          {% endfor %}
+        </div>
+      </div>
+      {% if deal.notes %}
+      <p class="deal-notes">{{ deal.notes }}</p>
+      {% endif %}
+    </div>
+    <a class="btn btn-ghost btn-sm" href="/deals">← Back to deals</a>
+  </div>
+
+  {% if error %}
+  <p class="alert alert-error" role="alert">{{ error }}</p>
+  {% endif %}
+  {% if notice %}
+  <p class="alert alert-success" role="status">{{ notice }}</p>
+  {% endif %}
+
+  <!-- Progress Strip & Next Action -->
+  <section class="card">
+    <ol class="stepper" aria-label="Deal progress">
+      {% for step_num, step_label in workflow_steps %}
+      <li class="stepper-item {% if deal.payment_status == 'paid' or step_num < deal.step_number %}is-done{% elif step_num == deal.step_number %}{% if deal.status == 'revision_needed' %}is-revision{% else %}is-current{% endif %}{% endif %}">
+        <span class="stepper-num">{{ step_num }}</span>
+        <span class="stepper-label">{{ step_label }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+
+    <div class="next-action-bar">
+      <div>
+        <div class="next-action-eyebrow">Step {{ deal.step_number }} of 7 · Next action</div>
+        <div class="next-action-title">{{ deal.next_action }}</div>
+        {% if deal.next_deadline %}
+        <div class="cell-sub">{{ deal.next_deadline_label }}: <strong>{{ deal.next_deadline }}</strong></div>
+        {% endif %}
+      </div>
+      {% if deal.status != "draft_sent" and deal.payment_status != "paid" %}
+      <form
+        method="post"
+        action="/deals/{{ deal.id }}/next"
+        hx-post="/deals/{{ deal.id }}/next"
+        hx-target="#deal-card-body"
+        hx-swap="outerHTML"
+      >
+        <button type="submit" class="btn btn-primary">Move to next step →</button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
+
+  <!-- Step 2: Deadlines -->
+  <section class="card">
+    <div class="section-head">
+      <h2>2. Deadlines</h2>
+      <span class="section-tag">Draft, feedback &amp; posting dates</span>
+    </div>
+
+    <form
+      method="post"
+      action="/deals/{{ deal.id }}/deadlines"
+      hx-post="/deals/{{ deal.id }}/deadlines"
+      hx-target="#deal-card-body"
+      hx-swap="outerHTML"
+      class="stack-form"
+    >
+      <div class="field-grid-3">
+        <div class="field">
+          <label for="draft_due_date">Draft due</label>
+          <input
+            id="draft_due_date"
+            name="draft_due_date"
+            type="date"
+            value="{{ deal.draft_due_date or '' }}"
+          >
+        </div>
+        <div class="field">
+          <label for="feedback_due_date">Feedback due</label>
+          <input
+            id="feedback_due_date"
+            name="feedback_due_date"
+            type="date"
+            value="{{ deal.feedback_due_date or '' }}"
+          >
+        </div>
+        <div class="field">
+          <label for="posting_due_date">Posting due</label>
+          <input
+            id="posting_due_date"
+            name="posting_due_date"
+            type="date"
+            value="{{ deal.posting_due_date or '' }}"
+          >
+        </div>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-ghost">Save deadlines</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- Step 3: Links & Promo Codes -->
+  <section class="card">
+    <div class="section-head">
+      <h2>3. Tracking links &amp; promo codes</h2>
+      <span class="section-tag">Creates /r/&#123;code&#125; with UTM parameters</span>
+    </div>
+
+    <div class="platform-list">
+      {% for p in deal.platforms %}
+      <div class="platform-box">
+        <div class="platform-box-head">
+          <span class="platform-chip platform-{{ p.platform }}">{{ p.platform }}</span>
+          <span class="click-pill">{{ p.click_count }} click{% if p.click_count != 1 %}s{% endif %}</span>
+        </div>
+
+        <form
+          method="post"
+          action="/deals/{{ deal.id }}/platforms/{{ p.id }}/tracking"
+          hx-post="/deals/{{ deal.id }}/platforms/{{ p.id }}/tracking"
+          hx-target="#deal-card-body"
+          hx-swap="outerHTML"
+          class="inline-grid-form"
+        >
+          <div class="field">
+            <label for="dest-{{ p.id }}">Brand destination URL</label>
+            <input
+              id="dest-{{ p.id }}"
+              name="destination_url"
+              type="url"
+              placeholder="https://brand.com/offer"
+              value="{{ p.destination_url or '' }}"
+            >
+          </div>
+          <div class="field">
+            <label for="promo-{{ p.id }}">Promo code</label>
+            <input
+              id="promo-{{ p.id }}"
+              name="promo_code"
+              type="text"
+              placeholder="e.g. RISHI10"
+              value="{{ p.promo_code or '' }}"
+            >
+          </div>
+          <button type="submit" class="btn btn-ghost align-end">Save</button>
+        </form>
+
+        {% if p.tracking_url %}
+        <div class="tracking-result">
+          <div class="tracking-row">
+            <span class="tracking-label">Redirect link:</span>
+            <a class="tracking-link" href="{{ p.tracking_url }}" target="_blank" rel="noopener noreferrer">{{ p.tracking_url }}</a>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              onclick="navigator.clipboard?.writeText(this.dataset.url).then(() => { const orig = this.textContent; this.textContent = 'Copied'; setTimeout(() => this.textContent = orig, 1400); });"
+              data-url="{{ p.tracking_url }}"
+            >Copy</button>
+          </div>
+          {% if p.utm_preview_url %}
+          <div class="cell-sub url-break">Forwards to: {{ p.utm_preview_url }}</div>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- Steps 4 & 5: Draft Sent & Brand Approval Loop -->
+  <section class="card">
+    <div class="section-head">
+      <h2>4 &amp; 5. Draft &amp; brand approval</h2>
+      <span class="section-tag">If not approved, revise and resend</span>
+    </div>
+
+    {% if deal.status in ("created", "deadlines_set", "links_ready", "revision_needed", "draft_sent") %}
+    <div class="approval-grid">
+      <form
+        method="post"
+        action="/deals/{{ deal.id }}/draft/send"
+        hx-post="/deals/{{ deal.id }}/draft/send"
+        hx-target="#deal-card-body"
+        hx-swap="outerHTML"
+        class="subcard stack-form"
+      >
+        <h3>{% if deal.status == "revision_needed" %}Resend revised draft{% else %}Log draft sent{% endif %}</h3>
+        <div class="field">
+          <label for="draft-send-note">Note <span class="muted-inline">(optional)</span></label>
+          <input id="draft-send-note" name="note" type="text" placeholder="e.g. Sent v1 via email">
+        </div>
+        <button type="submit" class="btn btn-primary">
+          {% if deal.status == "revision_needed" %}Log revised draft sent{% else %}Mark draft sent to brand{% endif %}
+        </button>
+      </form>
+
+      {% if deal.status in ("draft_sent", "revision_needed") %}
+      <form
+        method="post"
+        action="/deals/{{ deal.id }}/draft/decision"
+        hx-post="/deals/{{ deal.id }}/draft/decision"
+        hx-target="#deal-card-body"
+        hx-swap="outerHTML"
+        class="subcard stack-form"
+      >
+        <h3>5. Approved by brand?</h3>
+        <div class="field">
+          <label for="draft-decision-note">Feedback note <span class="muted-inline">(optional)</span></label>
+          <input id="draft-decision-note" name="note" type="text" placeholder="e.g. Shorten intro or Approved as-is">
+        </div>
+        <div class="button-row">
+          <button type="submit" name="approved" value="true" class="btn btn-success">Yes — Approved</button>
+          <button type="submit" name="approved" value="false" class="btn btn-danger-outline">No — Needs revision</button>
+        </div>
+      </form>
+      {% endif %}
+    </div>
+    {% else %}
+    <p class="inline-note">Draft approved — ready for posting and payment.</p>
+    {% endif %}
+
+    {% if deal.draft_events %}
+    <div class="history-wrap">
+      <h3>Draft history</h3>
+      <ul class="event-list">
+        {% for ev in deal.draft_events %}
+        <li class="event-item">
+          <span class="event-badge event-{{ ev.event_type }}">
+            {% if ev.event_type == "sent" %}Sent{% elif ev.event_type == "approved" %}Approved{% else %}Revision requested{% endif %}
+          </span>
+          <span class="event-note">{{ ev.note or "—" }}</span>
+          <span class="event-time">{{ ev.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</span>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endif %}
+  </section>
+
+  <!-- Step 6: Live Posts -->
+  <section class="card">
+    <div class="section-head">
+      <h2>6. Posted on each platform</h2>
+      <span class="section-tag">Deal moves to Posted once all platforms have a live URL</span>
+    </div>
+
+    {% if deal.status in ("approved", "posted", "payment_sent") %}
+    <div class="platform-list">
+      {% for p in deal.platforms %}
+      <div class="platform-box">
+        <div class="platform-box-head">
+          <span class="platform-chip platform-{{ p.platform }}">{{ p.platform }}</span>
+          {% if p.live_post_url %}
+          <span class="posted-pill">Posted</span>
+          {% else %}
+          <span class="cell-sub">Waiting for live link</span>
+          {% endif %}
+        </div>
+
+        <form
+          method="post"
+          action="/deals/{{ deal.id }}/platforms/{{ p.id }}/post"
+          hx-post="/deals/{{ deal.id }}/platforms/{{ p.id }}/post"
+          hx-target="#deal-card-body"
+          hx-swap="outerHTML"
+          class="inline-url-form"
+        >
+          <div class="field">
+            <label for="live-{{ p.id }}">Live post URL</label>
+            <input
+              id="live-{{ p.id }}"
+              name="live_post_url"
+              type="url"
+              placeholder="https://youtube.com/watch?v=..."
+              value="{{ p.live_post_url or '' }}"
+              required
+            >
+          </div>
+          <button type="submit" class="btn btn-ghost align-end">Save URL</button>
+        </form>
+
+        {% if p.live_post_url %}
+        <div class="tracking-result">
+          <a class="tracking-link url-break" href="{{ p.live_post_url }}" target="_blank" rel="noopener noreferrer">{{ p.live_post_url }}</a>
+          {% if p.posted_at %}
+          <div class="cell-sub">Saved {{ p.posted_at.strftime("%Y-%m-%d %H:%M UTC") }}</div>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="inline-note">Approve the draft in Step 5 first, then save the live post URLs here.</p>
+    {% endif %}
+  </section>
+
+  <!-- Optional Tracking Metrics (Diagram Step 7) -->
+  <section class="card">
+    <div class="section-head">
+      <h2>Manual tracking metrics <span class="muted-inline">(optional)</span></h2>
+      <span class="section-tag">Clicks are automatic; views &amp; retention are entered by hand</span>
+    </div>
+
+    <div class="platform-list">
+      {% for p in deal.platforms %}
+      <form
+        method="post"
+        action="/deals/{{ deal.id }}/platforms/{{ p.id }}/metrics"
+        hx-post="/deals/{{ deal.id }}/platforms/{{ p.id }}/metrics"
+        hx-target="#deal-card-body"
+        hx-swap="outerHTML"
+        class="metrics-row"
+      >
+        <div class="metrics-platform">
+          <span class="platform-chip platform-{{ p.platform }}">{{ p.platform }}</span>
+          <div class="cell-sub">Clicks: <strong>{{ p.click_count }}</strong></div>
+        </div>
+        <div class="field">
+          <label for="views-{{ p.id }}">Views</label>
+          <input
+            id="views-{{ p.id }}"
+            name="views"
+            type="number"
+            min="0"
+            placeholder="0"
+            value="{{ '' if p.views is none else p.views }}"
+          >
+        </div>
+        <div class="field">
+          <label for="ret-{{ p.id }}">Retention (%)</label>
+          <input
+            id="ret-{{ p.id }}"
+            name="retention_pct"
+            type="number"
+            min="0"
+            max="100"
+            step="0.1"
+            placeholder="42.5"
+            value="{{ '' if p.retention_pct is none else p.retention_pct }}"
+          >
+        </div>
+        <button type="submit" class="btn btn-ghost align-end">Save</button>
+      </form>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- Step 7: Payment (Diagram Step 9) -->
+  <section class="card">
+    <div class="section-head">
+      <h2>7. Payment status</h2>
+      <span class="section-tag">Track invoice from not sent → sent → paid</span>
+    </div>
+
+    <div class="payment-bar">
+      <div class="payment-current">
+        Current status:
+        {% if deal.payment_status == "paid" %}
+        <span class="status-badge status-paid">Paid</span>
+        {% elif deal.payment_status == "sent" %}
+        <span class="status-badge status-payment_sent">Sent for payment</span>
+        {% else %}
+        <span class="status-badge status-created">Not sent</span>
+        {% endif %}
+      </div>
+
+      {% if deal.status in ("posted", "payment_sent") %}
+      <form
+        method="post"
+        action="/deals/{{ deal.id }}/payment"
+        hx-post="/deals/{{ deal.id }}/payment"
+        hx-target="#deal-card-body"
+        hx-swap="outerHTML"
+        class="button-row"
+      >
+        <button type="submit" name="payment_status" value="not_sent" class="btn btn-ghost btn-sm {% if deal.payment_status == 'not_sent' %}is-selected{% endif %}">Not sent</button>
+        <button type="submit" name="payment_status" value="sent" class="btn btn-ghost btn-sm {% if deal.payment_status == 'sent' %}is-selected{% endif %}">Sent</button>
+        <button type="submit" name="payment_status" value="paid" class="btn btn-success btn-sm {% if deal.payment_status == 'paid' %}is-selected{% endif %}">Paid</button>
+      </form>
+      {% else %}
+      <p class="inline-note">Save live post URLs for all platforms in Step 6 before updating payment status.</p>
+      {% endif %}
+    </div>
+  </section>
+</div>
