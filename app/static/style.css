@@ -884,6 +884,38 @@ h1 {
   border-color: var(--primary);
 }
 
+/* Draft link & brand review */
+.draft-send-card,
+.draft-hint,
+.brand-draft-box,
+.brand-decision-form {
+  margin-top: 1rem;
+}
+
+.brand-review-shell {
+  max-width: 680px;
+  margin: 0 auto;
+}
+
+.brand-review-card .title-row {
+  margin: 0.35rem 0 1rem;
+}
+
+.brand-draft-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  background: #fafbfc;
+}
+
+.brand-draft-box p {
+  margin: 0 0 0.75rem;
+}
+
+.brand-draft-box .cell-sub {
+  margin-top: 0.5rem;
+}
+
 @media (max-width: 820px) {
   .stepper {
     grid-template-columns: repeat(2, 1fr);

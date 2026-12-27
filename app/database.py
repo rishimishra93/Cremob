@@ -26,6 +26,22 @@ class Base(DeclarativeBase):
     pass
 
 
+def ensure_deal_columns():
+    """Add newer deal columns to an existing SQLite DB created by an earlier version."""
+    if not DATABASE_URL.startswith("sqlite"):
+        return
+    with engine.begin() as conn:
+        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(deals)")}
+        if "draft_link" not in columns:
+            conn.exec_driver_sql("ALTER TABLE deals ADD COLUMN draft_link VARCHAR(2048)")
+        if "brand_review_token" not in columns:
+            conn.exec_driver_sql("ALTER TABLE deals ADD COLUMN brand_review_token VARCHAR(64)")
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_deals_brand_review_token "
+                "ON deals (brand_review_token)"
+            )
+
+
 def get_db():
     """FastAPI dependency that opens a DB session per request and closes it after."""
     db = SessionLocal()

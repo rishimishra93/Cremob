@@ -10,7 +10,7 @@ import getpass
 import sys
 
 from app import models  # noqa: F401 - ensures models are registered on Base.metadata
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, engine, ensure_deal_columns
 from app.services.auth_service import register_creator
 
 
@@ -23,8 +23,9 @@ def _prompt_password(prompt: str) -> str:
 
 
 def main() -> int:
-    # Make sure tables exist even if the web server hasn't been started yet.
+    # Make sure tables and newer columns exist even if the web server hasn't been started yet.
     Base.metadata.create_all(bind=engine)
+    ensure_deal_columns()
 
     print("Create cremob creator account")
     print("-" * 32)

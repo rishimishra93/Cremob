@@ -9,7 +9,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app import models  # noqa: F401 - ensures models are registered on Base.metadata
 from app.config import COOKIE_SECURE, SECRET_KEY
-from app.database import Base, engine, get_db
+from app.database import Base, engine, ensure_deal_columns, get_db
 from app.routes import api, pages, redirect
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -19,6 +19,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 async def lifespan(app: FastAPI):
     # Create SQLite tables automatically on startup if they don't exist yet.
     Base.metadata.create_all(bind=engine)
+    ensure_deal_columns()
     yield
 
 

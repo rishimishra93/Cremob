@@ -40,6 +40,10 @@ class PlatformTrackingRequest(BaseModel):
     promo_code: str | None = None
 
 
+class DraftLinkRequest(BaseModel):
+    draft_link: str
+
+
 class DraftSendRequest(BaseModel):
     note: str | None = None
 
@@ -102,6 +106,9 @@ class DealResponse(BaseModel):
     next_deadline: date | None
     next_deadline_label: str | None
     next_action: str
+    draft_link: str | None
+    brand_review_token: str | None
+    brand_review_url: str | None
     payment_status: str
     notes: str | None
     all_platforms_have_links: bool
@@ -109,6 +116,17 @@ class DealResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     platforms: list[DealPlatformResponse]
+    draft_events: list[DraftEventResponse]
+
+
+class BrandReviewResponse(BaseModel):
+    deal_id: int
+    brand_name: str
+    status: str
+    status_label: str
+    draft_link: str | None
+    can_decide: bool
+    latest_sent_note: str | None
     draft_events: list[DraftEventResponse]
 
 

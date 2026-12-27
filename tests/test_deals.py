@@ -183,19 +183,63 @@ def test_full_api_deal_lifecycle_and_revision_loop(test_env):
     assert api_click.status_code == 200
     assert api_click.json()["click_count"] == 2
 
-    # Steps 4 & 5: Draft sent -> revision requested -> resent -> approved
-    assert client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"}).json()["status"] == "draft_sent"
+    # Step 4: A draft link is required before the draft can be sent
+    no_link = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"})
+    assert no_link.status_code == 400
+    assert "Attach a draft link" in no_link.json()["detail"]
+
     assert (
-        client.post(f"/api/deals/{deal_id}/draft/decision", json={"approved": False, "note": "trim intro"}).json()["status"]
-        == "revision_needed"
+        client.patch(f"/api/deals/{deal_id}/draft/link", json={"draft_link": "javascript:alert(1)"}).status_code
+        == 400
     )
-    assert client.post(f"/api/deals/{deal_id}/next").json()["status"] == "draft_sent"
-    approved = client.post(
-        f"/api/deals/{deal_id}/draft/decision",
-        json={"approved": True, "note": "ready to publish"},
+    draft = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft-v1"},
     ).json()
-    assert approved["status"] == "approved"
-    assert len(approved["draft_events"]) == 4
+    token = draft["brand_review_token"]
+    assert draft["draft_link"] == "https://drive.example/draft-v1"
+    assert token and draft["brand_review_url"].endswith(f"/b/{token}")
+    assert draft["status"] == "links_ready"
+
+    assert client.get(f"/api/brand/{token}").json()["can_decide"] is False
+    assert client.get("/api/brand/not-a-real-token").status_code == 404
+    assert client.get("/b/not-a-real-token").status_code == 404
+    assert (
+        client.post(f"/api/brand/{token}/decision", json={"approved": True}).status_code == 400
+    )
+
+    assert client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"}).json()["status"] == "draft_sent"
+    brand_page = client.get(f"/b/{token}")
+    assert brand_page.status_code == 200
+    assert "https://drive.example/draft-v1" in brand_page.text
+    assert "Approve draft" in brand_page.text
+    assert client.get(f"/api/brand/{token}").json()["can_decide"] is True
+
+    # Step 5: Brand requests a revision through its own link
+    revision = client.post(
+        f"/api/brand/{token}/decision",
+        json={"approved": False, "note": "trim intro"},
+    ).json()
+    assert revision["status"] == "revision_needed"
+
+    # Creator updates the draft link and resends; the brand review link stays the same
+    updated = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft-v2"},
+    ).json()
+    assert updated["brand_review_token"] == token
+    assert client.post(f"/api/deals/{deal_id}/next").json()["status"] == "draft_sent"
+
+    approved = client.post(
+        f"/b/{token}/decision",
+        data={"approved": "true", "note": "ready to publish"},
+        follow_redirects=False,
+    )
+    assert approved.status_code == 303
+    approved_deal = client.get(f"/api/deals/{deal_id}").json()
+    assert approved_deal["status"] == "approved"
+    assert len(approved_deal["draft_events"]) == 4
+    assert client.get(f"/api/brand/{token}").json()["can_decide"] is False
 
     # Payment cannot be sent before posting
     assert client.patch(f"/api/deals/{deal_id}/payment", json={"payment_status": "sent"}).status_code == 400
@@ -284,6 +328,27 @@ def test_htmx_pages_workflow(test_env):
     assert ok_deadlines.status_code == 200
     assert "Deadlines saved." in ok_deadlines.text
     assert "Deadlines set" in ok_deadlines.text
+
+    # Creator tab has no brand approval section and asks for a draft link first
+    assert "Approved by brand?" not in ok_deadlines.text
+    assert "No — Needs revision" not in ok_deadlines.text
+    assert "Add your draft link above first" in ok_deadlines.text
+    early_send = client.post(f"{deal_url}/draft/send", data={"note": "v1"}, headers=hx)
+    assert early_send.status_code == 400
+    assert "Attach a draft link" in early_send.text
+
+    # Attaching a draft link generates the brand review link instantly
+    attach_link = client.post(
+        f"{deal_url}/draft/link",
+        data={"draft_link": "https://drive.example/creator-draft"},
+        headers=hx,
+    )
+    assert attach_link.status_code == 200
+    assert "Brand review link:" in attach_link.text
+    assert "Mark draft sent to brand" in attach_link.text
+    deal_id = int(deal_url.rsplit("/", 1)[1])
+    token = client.get(f"/api/deals/{deal_id}").json()["brand_review_token"]
+    assert client.get(f"/b/{token}").status_code == 200
 
     # Non-HTMX submit redirects cleanly back to the deal card
     plain = client.post(
