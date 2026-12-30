@@ -183,56 +183,73 @@
     </div>
   </section>
 
-  <!-- Steps 4 & 5: Draft Sent & Brand Approval Loop -->
+  <!-- Step 4: Draft Link & Brand Review (approval happens on the brand's own link) -->
   <section class="card">
     <div class="section-head">
-      <h2>4 &amp; 5. Draft &amp; brand approval</h2>
-      <span class="section-tag">If not approved, revise and resend</span>
+      <h2>4. Draft &amp; brand review</h2>
+      <span class="section-tag">Attach the draft link, then send the brand its review link</span>
     </div>
 
-    {% if deal.status in ("created", "deadlines_set", "links_ready", "revision_needed", "draft_sent") %}
-    <div class="approval-grid">
-      <form
-        method="post"
-        action="/deals/{{ deal.id }}/draft/send"
-        hx-post="/deals/{{ deal.id }}/draft/send"
-        hx-target="#deal-card-body"
-        hx-swap="outerHTML"
-        class="subcard stack-form"
-      >
-        <h3>{% if deal.status == "revision_needed" %}Resend revised draft{% else %}Log draft sent{% endif %}</h3>
-        <div class="field">
-          <label for="draft-send-note">Note <span class="muted-inline">(optional)</span></label>
-          <input id="draft-send-note" name="note" type="text" placeholder="e.g. Sent v1 via email">
-        </div>
-        <button type="submit" class="btn btn-primary">
-          {% if deal.status == "revision_needed" %}Log revised draft sent{% else %}Mark draft sent to brand{% endif %}
-        </button>
-      </form>
+    <form
+      method="post"
+      action="/deals/{{ deal.id }}/draft/link"
+      hx-post="/deals/{{ deal.id }}/draft/link"
+      hx-target="#deal-card-body"
+      hx-swap="outerHTML"
+      class="inline-url-form"
+    >
+      <div class="field">
+        <label for="draft-link">Draft link (video / file URL)</label>
+        <input
+          id="draft-link"
+          name="draft_link"
+          type="url"
+          placeholder="https://drive.google.com/..."
+          value="{{ deal.draft_link or '' }}"
+          required
+        >
+      </div>
+      <button type="submit" class="btn btn-ghost align-end">
+        {% if deal.draft_link %}Update draft link{% else %}Mark draft link attached{% endif %}
+      </button>
+    </form>
 
-      {% if deal.status in ("draft_sent", "revision_needed") %}
-      <form
-        method="post"
-        action="/deals/{{ deal.id }}/draft/decision"
-        hx-post="/deals/{{ deal.id }}/draft/decision"
-        hx-target="#deal-card-body"
-        hx-swap="outerHTML"
-        class="subcard stack-form"
-      >
-        <h3>5. Approved by brand?</h3>
-        <div class="field">
-          <label for="draft-decision-note">Feedback note <span class="muted-inline">(optional)</span></label>
-          <input id="draft-decision-note" name="note" type="text" placeholder="e.g. Shorten intro or Approved as-is">
-        </div>
-        <div class="button-row">
-          <button type="submit" name="approved" value="true" class="btn btn-success">Yes — Approved</button>
-          <button type="submit" name="approved" value="false" class="btn btn-danger-outline">No — Needs revision</button>
-        </div>
-      </form>
-      {% endif %}
+    {% if deal.brand_review_url %}
+    <div class="tracking-result">
+      <div class="tracking-row">
+        <span class="tracking-label">Brand review link:</span>
+        <a class="tracking-link url-break" href="{{ deal.brand_review_url }}" target="_blank" rel="noopener noreferrer">{{ deal.brand_review_url }}</a>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs"
+          onclick="navigator.clipboard?.writeText(this.dataset.url).then(() => { const orig = this.textContent; this.textContent = 'Copied'; setTimeout(() => this.textContent = orig, 1400); });"
+          data-url="{{ deal.brand_review_url }}"
+        >Copy</button>
+      </div>
+      <div class="cell-sub">Send this link to the brand — they can open the draft and approve or request a revision there.</div>
     </div>
-    {% else %}
-    <p class="inline-note">Draft approved — ready for posting and payment.</p>
+    {% endif %}
+
+    {% if deal.draft_link and deal.status not in ("approved", "posted", "payment_sent") %}
+    <form
+      method="post"
+      action="/deals/{{ deal.id }}/draft/send"
+      hx-post="/deals/{{ deal.id }}/draft/send"
+      hx-target="#deal-card-body"
+      hx-swap="outerHTML"
+      class="subcard stack-form draft-send-card"
+    >
+      <h3>{% if deal.status == "revision_needed" %}Resend revised draft to brand{% else %}Draft sent to brand?{% endif %}</h3>
+      <div class="field">
+        <label for="draft-send-note">Note <span class="muted-inline">(optional)</span></label>
+        <input id="draft-send-note" name="note" type="text" placeholder="e.g. Sent brand review link via email">
+      </div>
+      <button type="submit" class="btn btn-primary">
+        {% if deal.status == "revision_needed" %}Log revised draft sent{% else %}Mark draft sent to brand{% endif %}
+      </button>
+    </form>
+    {% elif not deal.draft_link %}
+    <p class="inline-note draft-hint">Add your draft link above first — you can only mark the draft as sent once a link is attached.</p>
     {% endif %}
 
     {% if deal.draft_events %}

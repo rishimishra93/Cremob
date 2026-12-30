@@ -5,10 +5,13 @@ from app.database import get_db
 from app.dependencies import get_current_user_api
 from app.models import User
 from app.schemas import (
+    BrandReviewResponse,
     DealCreateRequest,
     DealDeadlinesRequest,
     DealResponse,
+    DealStatusCountsResponse,
     DraftDecisionRequest,
+    DraftLinkRequest,
     DraftSendRequest,
     LivePostRequest,
     LoginRequest,
@@ -91,6 +94,14 @@ def api_create_deal(
         _handle_service_error(exc)
 
 
+@router.get("/deals/status-counts", response_model=DealStatusCountsResponse)
+def api_get_deal_status_counts(
+    current_user: User = Depends(get_current_user_api),
+    db: Session = Depends(get_db),
+):
+    return deal_service.get_deal_status_counts(db, user_id=current_user.id)
+
+
 @router.get("/deals/{deal_id}", response_model=DealResponse)
 def api_get_deal(
     deal_id: int,
@@ -139,6 +150,24 @@ def api_set_platform_tracking(
             platform_id=platform_id,
             destination_url=payload.destination_url,
             promo_code=payload.promo_code,
+        )
+    except (ValueError, LookupError) as exc:
+        _handle_service_error(exc)
+
+
+@router.patch("/deals/{deal_id}/draft/link", response_model=DealResponse)
+def api_attach_draft_link(
+    deal_id: int,
+    payload: DraftLinkRequest,
+    current_user: User = Depends(get_current_user_api),
+    db: Session = Depends(get_db),
+):
+    try:
+        return deal_service.attach_draft_link(
+            db,
+            user_id=current_user.id,
+            deal_id=deal_id,
+            draft_link=payload.draft_link,
         )
     except (ValueError, LookupError) as exc:
         _handle_service_error(exc)
@@ -244,6 +273,33 @@ def api_move_deal_to_next_step(
 ):
     try:
         return deal_service.move_deal_to_next_step(db, user_id=current_user.id, deal_id=deal_id)
+    except (ValueError, LookupError) as exc:
+        _handle_service_error(exc)
+
+
+# --- Brand review (token-based, no creator login) ---
+
+@router.get("/brand/{token}", response_model=BrandReviewResponse)
+def api_get_brand_review(token: str, db: Session = Depends(get_db)):
+    try:
+        return deal_service.get_brand_review(db, token=token)
+    except (ValueError, LookupError) as exc:
+        _handle_service_error(exc)
+
+
+@router.post("/brand/{token}/decision", response_model=DealResponse)
+def api_brand_decision(
+    token: str,
+    payload: DraftDecisionRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        return deal_service.record_brand_decision(
+            db,
+            token=token,
+            approved=payload.approved,
+            note=payload.note,
+        )
     except (ValueError, LookupError) as exc:
         _handle_service_error(exc)
 

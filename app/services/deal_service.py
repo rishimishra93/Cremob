@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import DEFAULT_CURRENCY
@@ -13,8 +14,10 @@ from app.models import (
     DraftEvent,
 )
 from app.services.tracking_service import (
+    build_brand_review_url,
     build_tracking_url,
     build_utm_url,
+    generate_brand_review_token,
     generate_short_code,
     validate_http_url,
 )
@@ -94,9 +97,9 @@ def _compute_next_action(deal: Deal) -> str:
     if deal.status == "deadlines_set":
         return "Add links & promo codes"
     if deal.status == "links_ready":
-        return "Send draft to brand"
+        return "Attach draft link & send to brand"
     if deal.status == "draft_sent":
-        return "Log brand decision (approved or revision)"
+        return "Waiting for brand decision on their review link"
     if deal.status == "revision_needed":
         return "Send revised draft to brand"
     if deal.status == "approved":
@@ -168,6 +171,9 @@ def serialize_deal(deal: Deal) -> dict:
         "next_deadline": next_deadline,
         "next_deadline_label": next_deadline_label,
         "next_action": _compute_next_action(deal),
+        "draft_link": deal.draft_link,
+        "brand_review_token": deal.brand_review_token,
+        "brand_review_url": build_brand_review_url(deal.brand_review_token),
         "payment_status": deal.payment_status,
         "notes": deal.notes,
         "all_platforms_have_links": all_have_links,
@@ -194,6 +200,22 @@ def list_deals(db: Session, user_id: int, status_filter: str | None = None) -> l
 
     deals = query.order_by(Deal.created_at.desc(), Deal.id.desc()).all()
     return [serialize_deal(deal) for deal in deals]
+
+
+def get_deal_status_counts(db: Session, user_id: int) -> dict[str, int]:
+    """Count a creator's deals per status, plus the total under 'all' (never affected by tab filter)."""
+    rows = (
+        db.query(Deal.status, func.count(Deal.id))
+        .filter(Deal.user_id == user_id)
+        .group_by(Deal.status)
+        .all()
+    )
+    counts = {"all": 0, **{status: 0 for status in VALID_DEAL_STATUSES}}
+    for status_value, count in rows:
+        counts["all"] += count
+        if status_value in counts:
+            counts[status_value] = count
+    return counts
 
 
 def create_deal(
@@ -324,11 +346,30 @@ def set_platform_link_and_code(
     return get_deal(db, user_id, deal_id)
 
 
+def attach_draft_link(db: Session, user_id: int, deal_id: int, draft_link: str) -> dict:
+    """Step 4: Attach the draft URL and instantly create the brand's review link (reused on revisions)."""
+    if not draft_link or not draft_link.strip():
+        raise ValueError("Draft link is required.")
+    clean_link = validate_http_url(draft_link)
+
+    deal = _get_deal_entity(db, user_id, deal_id)
+    deal.draft_link = clean_link
+    if not deal.brand_review_token:
+        deal.brand_review_token = generate_brand_review_token()
+    deal.updated_at = _utcnow()
+    db.commit()
+    return get_deal(db, user_id, deal_id)
+
+
 def log_draft_sent(db: Session, user_id: int, deal_id: int, note: str | None = None) -> dict:
     """Step 4: Manually log that a draft (or revised draft) was sent to the brand."""
     deal = _get_deal_entity(db, user_id, deal_id)
     if deal.status in ("approved", "posted", "payment_sent"):
         raise ValueError("Cannot log a draft as sent after the deal is already approved or posted.")
+    if not deal.draft_link:
+        raise ValueError("Attach a draft link before marking the draft as sent to the brand.")
+    if not deal.brand_review_token:
+        deal.brand_review_token = generate_brand_review_token()
 
     clean_note = note.strip() if note and note.strip() else None
     deal.draft_events.append(DraftEvent(event_type="sent", note=clean_note))
@@ -347,8 +388,8 @@ def log_draft_decision(
 ) -> dict:
     """Step 5: Record brand approval (Yes -> approved) or rejection (No -> revision_needed)."""
     deal = _get_deal_entity(db, user_id, deal_id)
-    if deal.status not in ("draft_sent", "revision_needed"):
-        raise ValueError("Log 'draft sent' before recording the brand's decision.")
+    if deal.status != "draft_sent":
+        raise ValueError("Log 'draft sent' before the brand can approve or request a revision.")
 
     clean_note = note.strip() if note and note.strip() else None
     if approved:
@@ -361,6 +402,41 @@ def log_draft_decision(
     deal.updated_at = _utcnow()
     db.commit()
     return get_deal(db, user_id, deal_id)
+
+
+def get_brand_review(db: Session, token: str) -> dict:
+    """Return the brand-facing review state for an unguessable brand review token."""
+    deal = (
+        db.query(Deal)
+        .options(joinedload(Deal.draft_events))
+        .filter(Deal.brand_review_token == token)
+        .first()
+    )
+    if not deal:
+        raise LookupError("This brand review link is not valid.")
+
+    latest_sent_note = next(
+        (event.note for event in reversed(deal.draft_events) if event.event_type == "sent" and event.note),
+        None,
+    )
+    return {
+        "deal_id": deal.id,
+        "brand_name": deal.brand_name,
+        "status": deal.status,
+        "status_label": STATUS_LABELS.get(deal.status, deal.status),
+        "draft_link": deal.draft_link,
+        "can_decide": deal.status == "draft_sent" and bool(deal.draft_link),
+        "latest_sent_note": latest_sent_note,
+        "draft_events": [serialize_draft_event(e) for e in deal.draft_events],
+    }
+
+
+def record_brand_decision(db: Session, token: str, approved: bool, note: str | None = None) -> dict:
+    """Step 5: Brand approves or requests a revision through its review link."""
+    deal = db.query(Deal).filter(Deal.brand_review_token == token).first()
+    if not deal:
+        raise LookupError("This brand review link is not valid.")
+    return log_draft_decision(db, user_id=deal.user_id, deal_id=deal.id, approved=approved, note=note)
 
 
 def save_live_post_url(

@@ -44,6 +44,18 @@ def build_tracking_url(short_code: str | None) -> str | None:
     return f"{BASE_URL}/r/{short_code}"
 
 
+def generate_brand_review_token() -> str:
+    """Generate an unguessable token for the brand's draft review link."""
+    return secrets.token_urlsafe(24)
+
+
+def build_brand_review_url(token: str | None) -> str | None:
+    """Return the full brand-facing review URL for a deal."""
+    if not token:
+        return None
+    return f"{BASE_URL}/b/{token}"
+
+
 def build_utm_url(destination_url: str, platform: str, brand_name: str, deal_id: int) -> str:
     """Append cremob UTM parameters to the brand URL while preserving existing query params."""
     parts = urlsplit(destination_url)

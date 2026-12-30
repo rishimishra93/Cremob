@@ -31,7 +31,7 @@ WORKFLOW_STEPS = [
     (2, "Deadlines"),
     (3, "Links & codes"),
     (4, "Draft sent"),
-    (5, "Approved"),
+    (5, "Brand review"),
     (6, "Posted"),
     (7, "Payment"),
 ]
@@ -183,6 +183,7 @@ def deals_list_page(
         "deals": deals,
         "active_status": status_filter or "",
         "status_options": STATUS_OPTIONS,
+        "status_counts": deal_service.get_deal_status_counts(db, user_id=current_user.id),
         "error": error,
     }
     if request.headers.get("HX-Request") == "true":
@@ -330,6 +331,29 @@ def deal_platform_tracking_submit(
     )
 
 
+@router.post("/deals/{deal_id}/draft/link")
+def deal_draft_link_submit(
+    request: Request,
+    deal_id: int,
+    draft_link: str = Form(""),
+    current_user: User = Depends(require_user_page),
+    db: Session = Depends(get_db),
+):
+    return _handle_deal_action(
+        request,
+        db,
+        current_user,
+        deal_id,
+        lambda: deal_service.attach_draft_link(
+            db,
+            user_id=current_user.id,
+            deal_id=deal_id,
+            draft_link=draft_link,
+        ),
+        success_notice="Draft link attached. Share the brand review link with the brand.",
+    )
+
+
 @router.post("/deals/{deal_id}/draft/send")
 def deal_draft_send_submit(
     request: Request,
@@ -465,3 +489,50 @@ def deal_next_step_submit(
         lambda: deal_service.move_deal_to_next_step(db, user_id=current_user.id, deal_id=deal_id),
         success_notice="Moved to the next step.",
     )
+
+
+# --- Brand draft review (opens from the link generated when creator attaches a draft link) ---
+
+def _render_brand_review(
+    request: Request,
+    db: Session,
+    token: str,
+    error: str | None = None,
+    status_code: int = status.HTTP_200_OK,
+):
+    try:
+        review = deal_service.get_brand_review(db, token=token)
+    except LookupError:
+        review = None
+        status_code = status.HTTP_404_NOT_FOUND
+    return templates.TemplateResponse(
+        request=request,
+        name="brand_review.html",
+        context={"token": token, "review": review, "error": error},
+        status_code=status_code,
+    )
+
+
+@router.get("/b/{token}")
+def brand_review_page(request: Request, token: str, db: Session = Depends(get_db)):
+    return _render_brand_review(request, db, token)
+
+
+@router.post("/b/{token}/decision")
+def brand_decision_submit(
+    request: Request,
+    token: str,
+    approved: str = Form(...),
+    note: str = Form(""),
+    db: Session = Depends(get_db),
+):
+    is_approved = approved.strip().lower() == "true"
+    try:
+        deal_service.record_brand_decision(db, token=token, approved=is_approved, note=note)
+    except LookupError:
+        return _render_brand_review(request, db, token, status_code=status.HTTP_404_NOT_FOUND)
+    except ValueError as exc:
+        return _render_brand_review(
+            request, db, token, error=str(exc), status_code=status.HTTP_400_BAD_REQUEST
+        )
+    return RedirectResponse(url=f"/b/{token}", status_code=status.HTTP_303_SEE_OTHER)

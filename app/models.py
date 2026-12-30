@@ -70,6 +70,10 @@ class Deal(Base):
     feedback_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     posting_due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
+    # Step 4: link to the actual draft + unguessable token for the brand's review page
+    draft_link: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    brand_review_token: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
+
     # Step 7 (diagram step 9): payment tracking
     payment_status: Mapped[str] = mapped_column(String(20), default="not_sent", nullable=False)
 

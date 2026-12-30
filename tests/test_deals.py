@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from app import models  # noqa: F401
 from app.database import Base, get_db
 from app.main import app
+from app.models import Deal
 from app.services.auth_service import register_creator
 
 
@@ -183,19 +184,63 @@ def test_full_api_deal_lifecycle_and_revision_loop(test_env):
     assert api_click.status_code == 200
     assert api_click.json()["click_count"] == 2
 
-    # Steps 4 & 5: Draft sent -> revision requested -> resent -> approved
-    assert client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"}).json()["status"] == "draft_sent"
+    # Step 4: A draft link is required before the draft can be sent
+    no_link = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"})
+    assert no_link.status_code == 400
+    assert "Attach a draft link" in no_link.json()["detail"]
+
     assert (
-        client.post(f"/api/deals/{deal_id}/draft/decision", json={"approved": False, "note": "trim intro"}).json()["status"]
-        == "revision_needed"
+        client.patch(f"/api/deals/{deal_id}/draft/link", json={"draft_link": "javascript:alert(1)"}).status_code
+        == 400
     )
-    assert client.post(f"/api/deals/{deal_id}/next").json()["status"] == "draft_sent"
-    approved = client.post(
-        f"/api/deals/{deal_id}/draft/decision",
-        json={"approved": True, "note": "ready to publish"},
+    draft = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft-v1"},
     ).json()
-    assert approved["status"] == "approved"
-    assert len(approved["draft_events"]) == 4
+    token = draft["brand_review_token"]
+    assert draft["draft_link"] == "https://drive.example/draft-v1"
+    assert token and draft["brand_review_url"].endswith(f"/b/{token}")
+    assert draft["status"] == "links_ready"
+
+    assert client.get(f"/api/brand/{token}").json()["can_decide"] is False
+    assert client.get("/api/brand/not-a-real-token").status_code == 404
+    assert client.get("/b/not-a-real-token").status_code == 404
+    assert (
+        client.post(f"/api/brand/{token}/decision", json={"approved": True}).status_code == 400
+    )
+
+    assert client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"}).json()["status"] == "draft_sent"
+    brand_page = client.get(f"/b/{token}")
+    assert brand_page.status_code == 200
+    assert "https://drive.example/draft-v1" in brand_page.text
+    assert "Approve draft" in brand_page.text
+    assert client.get(f"/api/brand/{token}").json()["can_decide"] is True
+
+    # Step 5: Brand requests a revision through its own link
+    revision = client.post(
+        f"/api/brand/{token}/decision",
+        json={"approved": False, "note": "trim intro"},
+    ).json()
+    assert revision["status"] == "revision_needed"
+
+    # Creator updates the draft link and resends; the brand review link stays the same
+    updated = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft-v2"},
+    ).json()
+    assert updated["brand_review_token"] == token
+    assert client.post(f"/api/deals/{deal_id}/next").json()["status"] == "draft_sent"
+
+    approved = client.post(
+        f"/b/{token}/decision",
+        data={"approved": "true", "note": "ready to publish"},
+        follow_redirects=False,
+    )
+    assert approved.status_code == 303
+    approved_deal = client.get(f"/api/deals/{deal_id}").json()
+    assert approved_deal["status"] == "approved"
+    assert len(approved_deal["draft_events"]) == 4
+    assert client.get(f"/api/brand/{token}").json()["can_decide"] is False
 
     # Payment cannot be sent before posting
     assert client.patch(f"/api/deals/{deal_id}/payment", json={"payment_status": "sent"}).status_code == 400
@@ -285,6 +330,27 @@ def test_htmx_pages_workflow(test_env):
     assert "Deadlines saved." in ok_deadlines.text
     assert "Deadlines set" in ok_deadlines.text
 
+    # Creator tab has no brand approval section and asks for a draft link first
+    assert "Approved by brand?" not in ok_deadlines.text
+    assert "No — Needs revision" not in ok_deadlines.text
+    assert "Add your draft link above first" in ok_deadlines.text
+    early_send = client.post(f"{deal_url}/draft/send", data={"note": "v1"}, headers=hx)
+    assert early_send.status_code == 400
+    assert "Attach a draft link" in early_send.text
+
+    # Attaching a draft link generates the brand review link instantly
+    attach_link = client.post(
+        f"{deal_url}/draft/link",
+        data={"draft_link": "https://drive.example/creator-draft"},
+        headers=hx,
+    )
+    assert attach_link.status_code == 200
+    assert "Brand review link:" in attach_link.text
+    assert "Mark draft sent to brand" in attach_link.text
+    deal_id = int(deal_url.rsplit("/", 1)[1])
+    token = client.get(f"/api/deals/{deal_id}").json()["brand_review_token"]
+    assert client.get(f"/b/{token}").status_code == 200
+
     # Non-HTMX submit redirects cleanly back to the deal card
     plain = client.post(
         f"{deal_url}/deadlines",
@@ -293,3 +359,99 @@ def test_htmx_pages_workflow(test_env):
     )
     assert plain.status_code == 303
     assert plain.headers["location"] == deal_url
+
+
+def test_deal_status_counts_api_and_filter_tabs(test_env):
+    client, session_factory = test_env
+    assert client.get("/api/deals/status-counts").status_code == 401
+
+    user_a = _create_and_login(client, session_factory, email="a@example.com", name="Creator A")
+
+    empty_expected = {
+        "all": 0,
+        "created": 0,
+        "deadlines_set": 0,
+        "links_ready": 0,
+        "draft_sent": 0,
+        "revision_needed": 0,
+        "approved": 0,
+        "posted": 0,
+        "payment_sent": 0,
+    }
+    assert client.get("/api/deals/status-counts").json() == empty_expected
+
+    statuses = [
+        "created",
+        "created",
+        "deadlines_set",
+        "links_ready",
+        "draft_sent",
+        "revision_needed",
+        "approved",
+        "posted",
+        "payment_sent",
+    ]
+    db = session_factory()
+    try:
+        for index, status_value in enumerate(statuses):
+            db.add(
+                Deal(
+                    user_id=user_a.id,
+                    brand_name=f"Brand {index}",
+                    amount=10000,
+                    currency="INR",
+                    status=status_value,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    expected = {
+        "all": 9,
+        "created": 2,
+        "deadlines_set": 1,
+        "links_ready": 1,
+        "draft_sent": 1,
+        "revision_needed": 1,
+        "approved": 1,
+        "posted": 1,
+        "payment_sent": 1,
+    }
+    counts_res = client.get("/api/deals/status-counts")
+    assert counts_res.status_code == 200
+    assert counts_res.json() == expected
+
+    # Full page shows counts on every tab
+    page = client.get("/deals")
+    assert page.status_code == 200
+    assert 'All <span class="filter-count">9</span>' in page.text
+    assert 'Created <span class="filter-count">2</span>' in page.text
+    assert 'Deadlines set <span class="filter-count">1</span>' in page.text
+    assert 'Payment sent <span class="filter-count">1</span>' in page.text
+
+    # Filtering via HTMX keeps unfiltered stage counts on all tabs
+    hx = {"HX-Request": "true"}
+    filtered = client.get("/deals?status=created", headers=hx)
+    assert filtered.status_code == 200
+    assert "<html" not in filtered.text
+    assert 'All <span class="filter-count">9</span>' in filtered.text
+    assert 'Created <span class="filter-count">2</span>' in filtered.text
+    assert 'Links ready <span class="filter-count">1</span>' in filtered.text
+    assert "Brand 0" in filtered.text and "Brand 1" in filtered.text
+    assert "Brand 2" not in filtered.text
+
+    # Another creator only sees their own counts
+    client.post("/api/auth/logout")
+    _create_and_login(client, session_factory, email="b@example.com", name="Creator B")
+    client.post(
+        "/api/deals",
+        json={"brand_name": "Other Brand", "platforms": ["tiktok"], "amount": 5000},
+    )
+    other_counts = client.get("/api/deals/status-counts").json()
+    assert other_counts["all"] == 1
+    assert other_counts["created"] == 1
+    assert other_counts["links_ready"] == 0
+    other_page = client.get("/deals?status=created")
+    assert 'All <span class="filter-count">1</span>' in other_page.text
+    assert 'Created <span class="filter-count">1</span>' in other_page.text

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% if review %}Draft for {{ review.brand_name }} — cremob{% else %}Link not found — cremob{% endif %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="topbar-left">
+        <span class="brand">cremob</span>
+        <span class="section-tag">Brand draft review</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="container page-content">
+    <div class="brand-review-shell">
+      {% if not review %}
+      <section class="card">
+        <h1>This review link is not valid</h1>
+        <p class="muted" style="margin-bottom: 0;">The link may be incorrect or no longer active. Please ask the creator for the link they sent you.</p>
+      </section>
+      {% else %}
+      <section class="card brand-review-card">
+        <div class="next-action-eyebrow">Draft review · {{ review.brand_name }}</div>
+        <div class="title-row">
+          <h1>Review the draft</h1>
+          <span class="status-badge status-{{ review.status }}">{{ review.status_label }}</span>
+        </div>
+
+        {% if error %}
+        <p class="alert alert-error" role="alert" style="margin-top: 1rem;">{{ error }}</p>
+        {% endif %}
+
+        {% if review.latest_sent_note %}
+        <p class="deal-notes">Note from creator: {{ review.latest_sent_note }}</p>
+        {% endif %}
+
+        {% if review.can_decide %}
+        <div class="brand-draft-box">
+          <p>Open the draft below, then approve it or request a revision.</p>
+          <a class="btn btn-primary" href="{{ review.draft_link }}" target="_blank" rel="noopener noreferrer">Open draft ↗</a>
+          <div class="cell-sub url-break">{{ review.draft_link }}</div>
+        </div>
+
+        <form method="post" action="/b/{{ token }}/decision" class="stack-form brand-decision-form">
+          <div class="field">
+            <label for="brand-note">Feedback note <span class="muted-inline">(optional)</span></label>
+            <input id="brand-note" name="note" type="text" placeholder="e.g. Looks great, or: shorten the intro">
+          </div>
+          <div class="button-row">
+            <button type="submit" name="approved" value="true" class="btn btn-success">Approve draft</button>
+            <button type="submit" name="approved" value="false" class="btn btn-danger-outline">Request revision</button>
+          </div>
+        </form>
+        {% elif review.status == "approved" %}
+        <div class="brand-draft-box">
+          <p>You approved this draft. The creator can now publish the post.</p>
+          {% if review.draft_link %}
+          <a class="btn btn-ghost" href="{{ review.draft_link }}" target="_blank" rel="noopener noreferrer">Open draft ↗</a>
+          {% endif %}
+        </div>
+        {% elif review.status == "revision_needed" %}
+        <div class="brand-draft-box">
+          <p>A revision was requested. The creator will update the draft and send you a message when it is ready to review again.</p>
+          {% if review.draft_link %}
+          <a class="btn btn-ghost" href="{{ review.draft_link }}" target="_blank" rel="noopener noreferrer">Open current draft ↗</a>
+          {% endif %}
+        </div>
+        {% elif review.status in ("posted", "payment_sent") %}
+        <div class="brand-draft-box">
+          <p>This draft was approved and the post is live. Nothing further is needed from you.</p>
+        </div>
+        {% else %}
+        <div class="brand-draft-box">
+          <p>The draft has not been sent to you yet. Check back once the creator sends you this link.</p>
+        </div>
+        {% endif %}
+
+        {% if review.draft_events %}
+        <div class="history-wrap">
+          <h3>Review history</h3>
+          <ul class="event-list">
+            {% for ev in review.draft_events %}
+            <li class="event-item">
+              <span class="event-badge event-{{ ev.event_type }}">
+                {% if ev.event_type == "sent" %}Sent{% elif ev.event_type == "approved" %}Approved{% else %}Revision requested{% endif %}
+              </span>
+              <span class="event-note">{{ ev.note or "—" }}</span>
+              <span class="event-time">{{ ev.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+      </section>
+      {% endif %}
+    </div>
+  </main>
+</body>
+</html>
