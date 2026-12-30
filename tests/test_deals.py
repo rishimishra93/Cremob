@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from app import models  # noqa: F401
 from app.database import Base, get_db
 from app.main import app
+from app.models import Deal
 from app.services.auth_service import register_creator
 
 
@@ -358,3 +359,99 @@ def test_htmx_pages_workflow(test_env):
     )
     assert plain.status_code == 303
     assert plain.headers["location"] == deal_url
+
+
+def test_deal_status_counts_api_and_filter_tabs(test_env):
+    client, session_factory = test_env
+    assert client.get("/api/deals/status-counts").status_code == 401
+
+    user_a = _create_and_login(client, session_factory, email="a@example.com", name="Creator A")
+
+    empty_expected = {
+        "all": 0,
+        "created": 0,
+        "deadlines_set": 0,
+        "links_ready": 0,
+        "draft_sent": 0,
+        "revision_needed": 0,
+        "approved": 0,
+        "posted": 0,
+        "payment_sent": 0,
+    }
+    assert client.get("/api/deals/status-counts").json() == empty_expected
+
+    statuses = [
+        "created",
+        "created",
+        "deadlines_set",
+        "links_ready",
+        "draft_sent",
+        "revision_needed",
+        "approved",
+        "posted",
+        "payment_sent",
+    ]
+    db = session_factory()
+    try:
+        for index, status_value in enumerate(statuses):
+            db.add(
+                Deal(
+                    user_id=user_a.id,
+                    brand_name=f"Brand {index}",
+                    amount=10000,
+                    currency="INR",
+                    status=status_value,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    expected = {
+        "all": 9,
+        "created": 2,
+        "deadlines_set": 1,
+        "links_ready": 1,
+        "draft_sent": 1,
+        "revision_needed": 1,
+        "approved": 1,
+        "posted": 1,
+        "payment_sent": 1,
+    }
+    counts_res = client.get("/api/deals/status-counts")
+    assert counts_res.status_code == 200
+    assert counts_res.json() == expected
+
+    # Full page shows counts on every tab
+    page = client.get("/deals")
+    assert page.status_code == 200
+    assert 'All <span class="filter-count">9</span>' in page.text
+    assert 'Created <span class="filter-count">2</span>' in page.text
+    assert 'Deadlines set <span class="filter-count">1</span>' in page.text
+    assert 'Payment sent <span class="filter-count">1</span>' in page.text
+
+    # Filtering via HTMX keeps unfiltered stage counts on all tabs
+    hx = {"HX-Request": "true"}
+    filtered = client.get("/deals?status=created", headers=hx)
+    assert filtered.status_code == 200
+    assert "<html" not in filtered.text
+    assert 'All <span class="filter-count">9</span>' in filtered.text
+    assert 'Created <span class="filter-count">2</span>' in filtered.text
+    assert 'Links ready <span class="filter-count">1</span>' in filtered.text
+    assert "Brand 0" in filtered.text and "Brand 1" in filtered.text
+    assert "Brand 2" not in filtered.text
+
+    # Another creator only sees their own counts
+    client.post("/api/auth/logout")
+    _create_and_login(client, session_factory, email="b@example.com", name="Creator B")
+    client.post(
+        "/api/deals",
+        json={"brand_name": "Other Brand", "platforms": ["tiktok"], "amount": 5000},
+    )
+    other_counts = client.get("/api/deals/status-counts").json()
+    assert other_counts["all"] == 1
+    assert other_counts["created"] == 1
+    assert other_counts["links_ready"] == 0
+    other_page = client.get("/deals?status=created")
+    assert 'All <span class="filter-count">1</span>' in other_page.text
+    assert 'Created <span class="filter-count">1</span>' in other_page.text

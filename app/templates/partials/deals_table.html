@@ -5,7 +5,7 @@
     hx-target="#deals-section"
     hx-push-url="true"
     class="filter-chip {% if not active_status %}is-active{% endif %}"
-  >All</a>
+  >All <span class="filter-count">{{ status_counts["all"] }}</span></a>
   {% for value, label in status_options %}
   <a
     href="/deals?status={{ value }}"
@@ -13,7 +13,7 @@
     hx-target="#deals-section"
     hx-push-url="true"
     class="filter-chip {% if active_status == value %}is-active{% endif %}"
-  >{{ label }}</a>
+  >{{ label }} <span class="filter-count">{{ status_counts[value] }}</span></a>
   {% endfor %}
 </div>
 

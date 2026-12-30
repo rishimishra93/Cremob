@@ -29,6 +29,18 @@ class DealCreateRequest(BaseModel):
     notes: str | None = None
 
 
+class DealStatusCountsResponse(BaseModel):
+    all: int
+    created: int
+    deadlines_set: int
+    links_ready: int
+    draft_sent: int
+    revision_needed: int
+    approved: int
+    posted: int
+    payment_sent: int
+
+
 class DealDeadlinesRequest(BaseModel):
     draft_due_date: date | None = None
     feedback_due_date: date | None = None

@@ -104,6 +104,7 @@ The app must be easy to migrate to React or Next.js later:
 | `get_user_by_id` | `auth_service` | `GET /api/auth/me` | Dependency guard |
 | `register_creator` | `auth_service` | *(CLI script only — no HTTP route)* | *(none)* |
 | `list_deals` | `deal_service` | `GET /api/deals` | `GET /deals` |
+| `get_deal_status_counts` | `deal_service` | `GET /api/deals/status-counts` | Included in `GET /deals` filter tabs |
 | `create_deal` | `deal_service` | `POST /api/deals` | `POST /deals` |
 | `get_deal` | `deal_service` | `GET /api/deals/{id}` | `GET /deals/{id}` |
 | `set_deal_deadlines` | `deal_service` | `PATCH /api/deals/{id}/deadlines` | `POST /deals/{id}/deadlines` |

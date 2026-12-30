@@ -290,6 +290,9 @@ h1 {
 }
 
 .filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
   padding: 0.35rem 0.75rem;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -308,6 +311,26 @@ h1 {
 .filter-chip.is-active {
   background: var(--text);
   border-color: var(--text);
+  color: #fff;
+}
+
+.filter-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 999px;
+  background: #eef2f7;
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.filter-chip.is-active .filter-count {
+  background: rgba(255, 255, 255, 0.2);
   color: #fff;
 }
 

@@ -183,6 +183,7 @@ def deals_list_page(
         "deals": deals,
         "active_status": status_filter or "",
         "status_options": STATUS_OPTIONS,
+        "status_counts": deal_service.get_deal_status_counts(db, user_id=current_user.id),
         "error": error,
     }
     if request.headers.get("HX-Request") == "true":

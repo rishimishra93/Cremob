@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import DEFAULT_CURRENCY
@@ -199,6 +200,22 @@ def list_deals(db: Session, user_id: int, status_filter: str | None = None) -> l
 
     deals = query.order_by(Deal.created_at.desc(), Deal.id.desc()).all()
     return [serialize_deal(deal) for deal in deals]
+
+
+def get_deal_status_counts(db: Session, user_id: int) -> dict[str, int]:
+    """Count a creator's deals per status, plus the total under 'all' (never affected by tab filter)."""
+    rows = (
+        db.query(Deal.status, func.count(Deal.id))
+        .filter(Deal.user_id == user_id)
+        .group_by(Deal.status)
+        .all()
+    )
+    counts = {"all": 0, **{status: 0 for status in VALID_DEAL_STATUSES}}
+    for status_value, count in rows:
+        counts["all"] += count
+        if status_value in counts:
+            counts[status_value] = count
+    return counts
 
 
 def create_deal(

@@ -9,6 +9,7 @@ from app.schemas import (
     DealCreateRequest,
     DealDeadlinesRequest,
     DealResponse,
+    DealStatusCountsResponse,
     DraftDecisionRequest,
     DraftLinkRequest,
     DraftSendRequest,
@@ -91,6 +92,14 @@ def api_create_deal(
         )
     except (ValueError, LookupError) as exc:
         _handle_service_error(exc)
+
+
+@router.get("/deals/status-counts", response_model=DealStatusCountsResponse)
+def api_get_deal_status_counts(
+    current_user: User = Depends(get_current_user_api),
+    db: Session = Depends(get_db),
+):
+    return deal_service.get_deal_status_counts(db, user_id=current_user.id)
 
 
 @router.get("/deals/{deal_id}", response_model=DealResponse)
