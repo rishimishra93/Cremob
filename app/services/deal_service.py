@@ -244,7 +244,15 @@ def create_deal(
         raise ValueError("Select at least one platform (YouTube, Instagram, or TikTok).")
 
     try:
-        decimal_amount = Decimal(str(amount)).quantize(Decimal("0.01"))
+        decimal_amount = Decimal(str(amount))
+    except (InvalidOperation, ValueError):
+        raise ValueError("Amount must be a valid number.")
+
+    if not decimal_amount.is_finite():
+        raise ValueError("Amount must be a finite number.")
+
+    try:
+        decimal_amount = decimal_amount.quantize(Decimal("0.01"))
     except (InvalidOperation, ValueError):
         raise ValueError("Amount must be a valid number.")
 
@@ -331,8 +339,9 @@ def set_platform_link_and_code(
         if not platform.short_code:
             platform.short_code = generate_short_code(db)
     else:
+        if platform.live_post_url:
+            raise ValueError("Cannot clear the destination URL after a live post URL is saved.")
         platform.destination_url = None
-        platform.short_code = None
 
     clean_code = promo_code.strip() if promo_code and promo_code.strip() else None
     platform.promo_code = clean_code
@@ -353,6 +362,8 @@ def attach_draft_link(db: Session, user_id: int, deal_id: int, draft_link: str) 
     clean_link = validate_http_url(draft_link)
 
     deal = _get_deal_entity(db, user_id, deal_id)
+    if deal.status in ("approved", "posted", "payment_sent"):
+        raise ValueError("Cannot change the draft link after the draft has been approved.")
     deal.draft_link = clean_link
     if not deal.brand_review_token:
         deal.brand_review_token = generate_brand_review_token()
@@ -364,8 +375,12 @@ def attach_draft_link(db: Session, user_id: int, deal_id: int, draft_link: str) 
 def log_draft_sent(db: Session, user_id: int, deal_id: int, note: str | None = None) -> dict:
     """Step 4: Manually log that a draft (or revised draft) was sent to the brand."""
     deal = _get_deal_entity(db, user_id, deal_id)
-    if deal.status in ("approved", "posted", "payment_sent"):
-        raise ValueError("Cannot log a draft as sent after the deal is already approved or posted.")
+    if deal.status not in ("links_ready", "draft_sent", "revision_needed"):
+        raise ValueError("Deal must be in Links ready, Draft sent, or Revision needed before marking a draft as sent.")
+    if not any((deal.draft_due_date, deal.feedback_due_date, deal.posting_due_date)):
+        raise ValueError("Set at least one deadline before marking the draft as sent.")
+    if not (deal.platforms and all(bool(p.destination_url) for p in deal.platforms)):
+        raise ValueError("Add a destination URL for every platform before marking the draft as sent.")
     if not deal.draft_link:
         raise ValueError("Attach a draft link before marking the draft as sent to the brand.")
     if not deal.brand_review_token:
@@ -432,11 +447,12 @@ def get_brand_review(db: Session, token: str) -> dict:
 
 
 def record_brand_decision(db: Session, token: str, approved: bool, note: str | None = None) -> dict:
-    """Step 5: Brand approves or requests a revision through its review link."""
+    """Step 5: Brand approves or requests a revision through its review link; returns brand review state."""
     deal = db.query(Deal).filter(Deal.brand_review_token == token).first()
     if not deal:
         raise LookupError("This brand review link is not valid.")
-    return log_draft_decision(db, user_id=deal.user_id, deal_id=deal.id, approved=approved, note=note)
+    log_draft_decision(db, user_id=deal.user_id, deal_id=deal.id, approved=approved, note=note)
+    return get_brand_review(db, token=token)
 
 
 def save_live_post_url(
