@@ -330,15 +330,16 @@ def test_htmx_pages_workflow(test_env):
     assert "Deadlines saved." in ok_deadlines.text
     assert "Deadlines set" in ok_deadlines.text
 
-    # Creator tab has no brand approval section and asks for a draft link first
+    # Creator tab has no brand approval section and shows what is missing before draft send
     assert "Approved by brand?" not in ok_deadlines.text
     assert "No — Needs revision" not in ok_deadlines.text
-    assert "Add your draft link above first" in ok_deadlines.text
+    assert "Add a destination URL for every platform" in ok_deadlines.text
+    assert "Mark draft sent to brand" not in ok_deadlines.text
     early_send = client.post(f"{deal_url}/draft/send", data={"note": "v1"}, headers=hx)
     assert early_send.status_code == 400
-    assert "Attach a draft link" in early_send.text
+    assert "destination URL" in early_send.text
 
-    # Attaching a draft link generates the brand review link instantly
+    # Attaching a draft link generates the brand review link instantly, but a destination URL is still needed
     attach_link = client.post(
         f"{deal_url}/draft/link",
         data={"draft_link": "https://drive.example/creator-draft"},
@@ -346,8 +347,16 @@ def test_htmx_pages_workflow(test_env):
     )
     assert attach_link.status_code == 200
     assert "Brand review link:" in attach_link.text
-    assert "Mark draft sent to brand" in attach_link.text
+    assert "Mark draft sent to brand" not in attach_link.text
+    assert "Add a destination URL for every platform" in attach_link.text
     deal_id = int(deal_url.rsplit("/", 1)[1])
+    platform_id = client.get(f"/api/deals/{deal_id}").json()["platforms"][0]["id"]
+    client.post(
+        f"{deal_url}/platforms/{platform_id}/tracking",
+        data={"destination_url": "https://brand.example/offer", "promo_code": "RISHI10"},
+        headers=hx,
+    )
+    assert "Mark draft sent to brand" in client.get(deal_url, headers=hx).text
     token = client.get(f"/api/deals/{deal_id}").json()["brand_review_token"]
     assert client.get(f"/b/{token}").status_code == 200
 
@@ -455,3 +464,367 @@ def test_deal_status_counts_api_and_filter_tabs(test_env):
     other_page = client.get("/deals?status=created")
     assert 'All <span class="filter-count">1</span>' in other_page.text
     assert 'Created <span class="filter-count">1</span>' in other_page.text
+
+
+def test_brand_decision_api_returns_brand_review_without_private_fields(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    created = client.post(
+        "/api/deals",
+        json={
+            "brand_name": "Secret Deal Brand",
+            "platforms": ["youtube", "instagram"],
+            "amount": 85000,
+            "notes": "Confidential negotiation notes",
+        },
+    ).json()
+    deal_id = created["id"]
+    yt_id = created["platforms"][0]["id"]
+    ig_id = created["platforms"][1]["id"]
+    client.patch(
+        f"/api/deals/{deal_id}/deadlines",
+        json={"draft_due_date": "2026-12-28"},
+    )
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/tracking",
+        json={"destination_url": "https://brand.example/offer", "promo_code": "SECRET10"},
+    )
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{ig_id}/tracking",
+        json={"destination_url": "https://brand.example/ig", "promo_code": "IGCODE"},
+    )
+    token = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/brand-draft"},
+    ).json()["brand_review_token"]
+    sent = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"})
+    assert sent.status_code == 200
+
+    # Brand calls the token-guarded endpoint without the creator's session
+    client.post("/api/auth/logout")
+    res = client.post(
+        f"/api/brand/{token}/decision",
+        json={"approved": True, "note": "Approved by brand"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+
+    assert set(data.keys()) == {
+        "deal_id",
+        "brand_name",
+        "status",
+        "status_label",
+        "draft_link",
+        "can_decide",
+        "latest_sent_note",
+        "draft_events",
+    }
+    for private_field in ("amount", "notes", "payment_status", "platforms", "currency", "user_id"):
+        assert private_field not in data
+    assert "SECRET10" not in res.text
+    assert "Confidential negotiation notes" not in res.text
+
+    assert data["deal_id"] == deal_id
+    assert data["brand_name"] == "Secret Deal Brand"
+    assert data["status"] == "approved"
+    assert data["status_label"] == "Approved"
+    assert data["draft_link"] == "https://drive.example/brand-draft"
+    assert data["can_decide"] is False
+    assert data["draft_events"][-1]["event_type"] == "approved"
+    assert data["draft_events"][-1]["note"] == "Approved by brand"
+
+
+@pytest.mark.parametrize("final_status", ["approved", "posted", "payment_sent"])
+def test_attach_draft_link_rejected_after_approval(test_env, final_status):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    deal = client.post(
+        "/api/deals",
+        json={"brand_name": "Locked Draft Brand", "platforms": ["youtube"], "amount": 25000},
+    ).json()
+    deal_id = deal["id"]
+    platform_id = deal["platforms"][0]["id"]
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example"},
+    )
+    draft = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/approved-draft"},
+    ).json()
+    token = draft["brand_review_token"]
+    sent = client.post(f"/api/deals/{deal_id}/draft/send", json={})
+    assert sent.status_code == 200
+    client.post(f"/api/brand/{token}/decision", json={"approved": True})
+
+    if final_status in ("posted", "payment_sent"):
+        client.patch(
+            f"/api/deals/{deal_id}/platforms/{platform_id}/post",
+            json={"live_post_url": "https://youtube.com/watch?v=abc"},
+        )
+    if final_status == "payment_sent":
+        client.patch(f"/api/deals/{deal_id}/payment", json={"payment_status": "sent"})
+
+    assert client.get(f"/api/deals/{deal_id}").json()["status"] == final_status
+
+    res = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/changed-draft"},
+    )
+    assert res.status_code == 400
+    assert "Cannot change the draft link" in res.json()["detail"]
+    current = client.get(f"/api/deals/{deal_id}").json()
+    assert current["draft_link"] == "https://drive.example/approved-draft"
+    assert current["brand_review_token"] == token
+
+    if final_status == "approved":
+        html_res = client.post(
+            f"/deals/{deal_id}/draft/link",
+            data={"draft_link": "https://drive.example/changed-draft"},
+            headers={"HX-Request": "true"},
+        )
+        assert html_res.status_code == 400
+        assert "Cannot change the draft link" in html_res.text
+
+
+@pytest.mark.parametrize("cleared_value", ["", None])
+def test_clearing_destination_url_rejected_once_short_code_exists(test_env, cleared_value):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    deal = client.post(
+        "/api/deals",
+        json={"brand_name": "Stable Link Brand", "platforms": ["youtube"], "amount": 15000},
+    ).json()
+    deal_id = deal["id"]
+    platform_id = deal["platforms"][0]["id"]
+
+    first = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example/v1?ref=abc", "promo_code": "FIRST10"},
+    ).json()
+    short_code = first["platforms"][0]["short_code"]
+    tracking_url = first["platforms"][0]["tracking_url"]
+    assert short_code
+
+    assert client.get(f"/r/{short_code}", follow_redirects=False).status_code == 307
+
+    # Once a short_code exists, clearing the URL must be rejected (published redirects would break)
+    cleared = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": cleared_value, "promo_code": ""},
+    )
+    assert cleared.status_code == 400
+    assert "short_code" in cleared.json()["detail"] or "short code" in cleared.json()["detail"].lower()
+    platform = client.get(f"/api/deals/{deal_id}").json()["platforms"][0]
+    assert platform["destination_url"] == "https://brand.example/v1?ref=abc"
+    assert platform["short_code"] == short_code
+    assert platform["tracking_url"] == tracking_url
+    assert platform["promo_code"] == "FIRST10"
+    assert platform["click_count"] == 1
+
+    # Promo code editing still works while keeping the destination URL and short_code
+    promo_updated = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example/v1?ref=abc", "promo_code": "PROMO-only"},
+    )
+    assert promo_updated.status_code == 200
+    assert promo_updated.json()["platforms"][0]["promo_code"] == "PROMO-only"
+    assert promo_updated.json()["platforms"][0]["short_code"] == short_code
+
+    html_cleared = client.post(
+        f"/deals/{deal_id}/platforms/{platform_id}/tracking",
+        data={"destination_url": "  ", "promo_code": ""},
+        headers={"HX-Request": "true"},
+    )
+    assert html_cleared.status_code == 400
+    assert "short_code" in html_cleared.text
+
+    html_promo = client.post(
+        f"/deals/{deal_id}/platforms/{platform_id}/tracking",
+        data={"destination_url": "https://brand.example/v1?ref=abc", "promo_code": "HTML10"},
+        headers={"HX-Request": "true"},
+    )
+    assert html_promo.status_code == 200
+    assert "HTML10" in html_promo.text
+
+    # Changing to another valid URL must reuse the same short_code and keep click history
+    restored = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example/v2", "promo_code": "SECOND10"},
+    )
+    assert restored.status_code == 200
+    platform = restored.json()["platforms"][0]
+    assert platform["destination_url"] == "https://brand.example/v2"
+    assert platform["short_code"] == short_code
+    assert platform["click_count"] == 1
+
+    redirect = client.get(f"/r/{short_code}", follow_redirects=False)
+    assert redirect.status_code == 307
+    assert redirect.headers["location"].startswith("https://brand.example/v2?")
+    assert client.get(f"/api/deals/{deal_id}").json()["platforms"][0]["click_count"] == 2
+
+
+def test_clearing_destination_url_rejected_after_live_post(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    deal = client.post(
+        "/api/deals",
+        json={"brand_name": "Published Brand", "platforms": ["youtube"], "amount": 30000},
+    ).json()
+    deal_id = deal["id"]
+    platform_id = deal["platforms"][0]["id"]
+
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+    tracked = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example/live", "promo_code": "PROMO"},
+    ).json()
+    short_code = tracked["platforms"][0]["short_code"]
+    token = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft"},
+    ).json()["brand_review_token"]
+    sent = client.post(f"/api/deals/{deal_id}/draft/send", json={})
+    assert sent.status_code == 200
+    client.post(f"/api/brand/{token}/decision", json={"approved": True})
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/post",
+        json={"live_post_url": "https://youtube.com/watch?v=live"},
+    )
+
+    # Clearing a URL after the post is live must be rejected
+    res = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "", "promo_code": ""},
+    )
+    assert res.status_code == 400
+    assert "live post URL" in res.json()["detail"]
+    platform = client.get(f"/api/deals/{deal_id}").json()["platforms"][0]
+    assert platform["destination_url"] == "https://brand.example/live"
+    assert platform["short_code"] == short_code
+
+    html_res = client.post(
+        f"/deals/{deal_id}/platforms/{platform_id}/tracking",
+        data={"destination_url": "  ", "promo_code": ""},
+        headers={"HX-Request": "true"},
+    )
+    assert html_res.status_code == 400
+    assert "live post URL" in html_res.text
+
+    # Changing to another valid URL still works and keeps the same short_code
+    updated = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example/new-landing", "promo_code": "PROMO"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["platforms"][0]["destination_url"] == "https://brand.example/new-landing"
+    assert updated.json()["platforms"][0]["short_code"] == short_code
+
+def test_log_draft_sent_requires_ready_state_deadline_and_platform_links(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    res = client.post("/api/deals", json={"brand_name": "Skip", "platforms": ["youtube"], "amount": 1000})
+    assert res.status_code == 201
+    deal_id = res.json()["id"]
+    yt_id = res.json()["platforms"][0]["id"]
+
+    # Draft link can be attached early, but sending must not skip workflow steps.
+    client.patch(f"/api/deals/{deal_id}/draft/link", json={"draft_link": "https://drive.example/d1"})
+    bad = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"})
+    assert bad.status_code == 400
+
+    # Deadline set but destination URL still missing -> blocked.
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+    bad2 = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"})
+    assert bad2.status_code == 400
+
+    # All platforms have destination URL -> links_ready, sending is allowed.
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/tracking",
+        json={"destination_url": "https://acme.example/offer"},
+    )
+    ok = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v1"})
+    assert ok.status_code == 200
+    assert ok.json()["status"] == "draft_sent"
+
+    # Resending from draft_sent is allowed.
+    ok2 = client.post(f"/api/deals/{deal_id}/draft/send", json={"note": "v2"})
+    assert ok2.status_code == 200
+    assert ok2.json()["status"] == "draft_sent"
+
+def test_secret_key_rejects_missing_default_and_placeholder():
+    from app.config import validate_secret_key
+
+    for bad in ("", "dev-change-me-before-deploy", "replace-this-with-a-long-random-string"):
+        with pytest.raises(RuntimeError) as exc:
+            validate_secret_key(bad)
+        assert "SECRET_KEY" in str(exc.value)
+
+    assert validate_secret_key("a-real-long-random-secret") == "a-real-long-random-secret"
+
+def test_non_finite_amount_rejected(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    form = client.post(
+        "/deals",
+        data={"brand_name": "Bad Amount", "platforms": ["youtube"], "amount": "nan", "currency": "INR"},
+    )
+    assert form.status_code == 400
+    assert "Amount" in form.text
+
+    api = client.post(
+        "/api/deals",
+        json={"brand_name": "Bad Amount", "platforms": ["youtube"], "amount": "nan"},
+    )
+    assert api.status_code in (400, 422)
+    assert "finite" in api.text.lower()
+
+def test_deal_card_hides_draft_send_when_not_ready_and_locks_after_approval(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    created = client.post(
+        "/api/deals",
+        json={"brand_name": "UI Deal", "platforms": ["youtube"], "amount": 1000},
+    ).json()
+    deal_id = created["id"]
+    yt_id = created["platforms"][0]["id"]
+
+    # Draft link attached but workflow steps are incomplete: do not offer send action.
+    client.patch(f"/api/deals/{deal_id}/draft/link", json={"draft_link": "https://drive.example/d1"})
+    page = client.get(f"/deals/{deal_id}")
+    assert page.status_code == 200
+    assert "Mark draft sent to brand" not in page.text
+    assert "Set at least one deadline" in page.text or "destination URL" in page.text.lower()
+
+    # Deadline exists but destination URL is missing: still blocked with a clear reason.
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+    page = client.get(f"/deals/{deal_id}")
+    assert "Mark draft sent to brand" not in page.text
+    assert "destination url" in page.text.lower()
+
+    # All prerequisites met: send action is available.
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{yt_id}/tracking",
+        json={"destination_url": "https://brand.example"},
+    )
+    page = client.get(f"/deals/{deal_id}")
+    assert "Mark draft sent to brand" in page.text
+
+    # After approval the draft link is read-only and send action is gone.
+    token = client.get(f"/api/deals/{deal_id}").json()["brand_review_token"]
+    client.post(f"/api/deals/{deal_id}/draft/send", json={})
+    client.post(f"/api/brand/{token}/decision", json={"approved": True})
+    page = client.get(f"/deals/{deal_id}")
+    assert "Mark draft sent to brand" not in page.text
+    assert "Log revised draft sent" not in page.text
+    assert "https://drive.example/d1" in page.text
+    assert "Update draft link" not in page.text
+    assert 'name="draft_link"' not in page.text

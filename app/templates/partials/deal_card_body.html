@@ -190,6 +190,7 @@
       <span class="section-tag">Attach the draft link, then send the brand its review link</span>
     </div>
 
+    {% if deal.can_edit_draft_link %}
     <form
       method="post"
       action="/deals/{{ deal.id }}/draft/link"
@@ -213,6 +214,19 @@
         {% if deal.draft_link %}Update draft link{% else %}Mark draft link attached{% endif %}
       </button>
     </form>
+    {% else %}
+    <div class="tracking-result">
+      <div class="tracking-row">
+        <span class="tracking-label">Draft link:</span>
+        {% if deal.draft_link %}
+        <a class="tracking-link url-break" href="{{ deal.draft_link }}" target="_blank" rel="noopener noreferrer">{{ deal.draft_link }}</a>
+        {% else %}
+        <span class="cell-sub">No draft link attached.</span>
+        {% endif %}
+      </div>
+      <div class="cell-sub">Draft link is read-only after approval.</div>
+    </div>
+    {% endif %}
 
     {% if deal.brand_review_url %}
     <div class="tracking-result">
@@ -230,7 +244,7 @@
     </div>
     {% endif %}
 
-    {% if deal.draft_link and deal.status not in ("approved", "posted", "payment_sent") %}
+    {% if deal.can_send_draft %}
     <form
       method="post"
       action="/deals/{{ deal.id }}/draft/send"
@@ -248,8 +262,8 @@
         {% if deal.status == "revision_needed" %}Log revised draft sent{% else %}Mark draft sent to brand{% endif %}
       </button>
     </form>
-    {% elif not deal.draft_link %}
-    <p class="inline-note draft-hint">Add your draft link above first — you can only mark the draft as sent once a link is attached.</p>
+    {% elif deal.can_edit_draft_link %}
+    <p class="inline-note draft-hint">{{ deal.draft_send_block_reason }}</p>
     {% endif %}
 
     {% if deal.draft_events %}

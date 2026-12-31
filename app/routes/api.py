@@ -287,7 +287,7 @@ def api_get_brand_review(token: str, db: Session = Depends(get_db)):
         _handle_service_error(exc)
 
 
-@router.post("/brand/{token}/decision", response_model=DealResponse)
+@router.post("/brand/{token}/decision", response_model=BrandReviewResponse)
 def api_brand_decision(
     token: str,
     payload: DraftDecisionRequest,

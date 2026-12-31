@@ -121,9 +121,10 @@ The app must be easy to migrate to React or Next.js later:
 | `count_link_click` | `tracking_service` | `GET /api/tracking/{short_code}` | `GET /r/{short_code}` (307 redirect) |
 
 ### Brand Review Link Rules
-- `attach_draft_link` validates the draft URL (http/https only), stores `deals.draft_link`, and generates `brand_review_token` immediately if missing. Updating the draft link keeps the same token/link.
-- `log_draft_sent` rejects requests when `draft_link` is missing.
+- `attach_draft_link` validates the draft URL (http/https only), stores `deals.draft_link`, and generates `brand_review_token` immediately if missing. Updating the draft link keeps the same token/link, and is rejected once the deal is `approved`, `posted`, or `payment_sent`.
+- `log_draft_sent` is allowed only from `links_ready`, `draft_sent`, or `revision_needed`. It requires at least one deadline, a destination URL on every platform, and a draft link. `serialize_deal` exposes `can_send_draft`, `draft_send_block_reason`, and `can_edit_draft_link` so the deal card shows only actions the service allows; after approval the draft link is read-only.
 - `/b/{token}` and `/api/brand/{token}*` are token-guarded and do **not** require the creator session. `record_brand_decision` only accepts decisions while the deal is `draft_sent`.
+- `record_brand_decision` returns the brand-safe review dict (`get_brand_review`), and `POST /api/brand/{token}/decision` uses `response_model=BrandReviewResponse`. It never returns `DealResponse` or exposes `amount`, `notes`, `payment_status`, or platform promo codes.
 
 ### Tracking Redirect Rules
 Visiting `GET /r/{short_code}` calls `count_link_click(db, short_code)`, which:
@@ -134,6 +135,8 @@ Visiting `GET /r/{short_code}` calls `count_link_click(db, short_code)`, which:
    - `utm_medium=influencer`
    - `utm_campaign=cremob_<deal_id>_<brand_slug>`
 4. Redirects (HTTP 307) to the resulting URL.
+
+A platform's `short_code` is created once with its first destination URL and is never deleted or regenerated. `set_platform_link_and_code` rejects clearing `destination_url` once a `short_code` exists (400); changing to another valid URL still works and keeps the same `short_code`, and promo code editing still works.
 
 ## Pages (Phase 1)
 1. **Login** (`/login`)
@@ -198,5 +201,8 @@ d:\Cremob\
 - Platform environment: Windows (`PowerShell`).
 - Use UTC timezone-aware datetimes (`datetime.now(timezone.utc)`).
 - Validate URLs (allow `http://` and `https://` only) before storing `draft_link`, `destination_url`, or `live_post_url`.
+- Reject non-finite deal amounts (`nan`, `inf`, `-inf`) with a normal validation error (HTML 400 / API 400 or 422).
 - Never log, print, or store plaintext passwords or `SECRET_KEY` values in git.
+- App startup fails with a clear error if `SECRET_KEY` is missing, the default, or the `.env.example` placeholder. Set a long random `SECRET_KEY` in `.env`/environment (see `README.md`).
+- Pytest sets a test-only `SECRET_KEY` via `tests/conftest.py`.
 - Keep commits/changes scoped to the current build step and tell the user how to run and test each step before moving on.
