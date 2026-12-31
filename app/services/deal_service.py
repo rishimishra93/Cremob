@@ -68,6 +68,23 @@ def _get_platform_entity(deal: Deal, platform_id: int) -> DealPlatform:
     raise LookupError("Platform not found on this deal.")
 
 
+def _draft_send_block_reason(deal: Deal) -> str | None:
+    """Return why draft-send is blocked, or None when the action is allowed."""
+    if deal.status not in ("links_ready", "draft_sent", "revision_needed"):
+        if not any((deal.draft_due_date, deal.feedback_due_date, deal.posting_due_date)):
+            return "Set at least one deadline before marking the draft as sent."
+        if not (deal.platforms and all(bool(p.destination_url) for p in deal.platforms)):
+            return "Add a destination URL for every platform before marking the draft as sent."
+        return "Finish setting deadlines and platform links before marking the draft as sent."
+    if not any((deal.draft_due_date, deal.feedback_due_date, deal.posting_due_date)):
+        return "Set at least one deadline before marking the draft as sent."
+    if not (deal.platforms and all(bool(p.destination_url) for p in deal.platforms)):
+        return "Add a destination URL for every platform before marking the draft as sent."
+    if not deal.draft_link:
+        return "Attach a draft link before marking the draft as sent to the brand."
+    return None
+
+
 def _compute_next_deadline(deal: Deal) -> tuple[date | None, str | None]:
     if deal.status in ("created", "deadlines_set", "links_ready", "revision_needed"):
         candidates = (
@@ -154,6 +171,7 @@ def serialize_deal(deal: Deal) -> dict:
     all_have_links = bool(deal.platforms) and all(bool(p.destination_url) for p in deal.platforms)
     all_posted = bool(deal.platforms) and all(bool(p.live_post_url) for p in deal.platforms)
     status_label = "Paid" if deal.payment_status == "paid" else STATUS_LABELS.get(deal.status, deal.status)
+    draft_send_block_reason = _draft_send_block_reason(deal)
 
     return {
         "id": deal.id,
@@ -178,6 +196,9 @@ def serialize_deal(deal: Deal) -> dict:
         "notes": deal.notes,
         "all_platforms_have_links": all_have_links,
         "all_platforms_posted": all_posted,
+        "can_send_draft": draft_send_block_reason is None,
+        "draft_send_block_reason": draft_send_block_reason,
+        "can_edit_draft_link": deal.status not in ("approved", "posted", "payment_sent"),
         "created_at": deal.created_at,
         "updated_at": deal.updated_at,
         "platforms": [serialize_platform(p, deal) for p in deal.platforms],
@@ -341,6 +362,8 @@ def set_platform_link_and_code(
     else:
         if platform.live_post_url:
             raise ValueError("Cannot clear the destination URL after a live post URL is saved.")
+        if platform.short_code:
+            raise ValueError("Cannot clear the destination URL once a short_code has been created.")
         platform.destination_url = None
 
     clean_code = promo_code.strip() if promo_code and promo_code.strip() else None
@@ -375,14 +398,9 @@ def attach_draft_link(db: Session, user_id: int, deal_id: int, draft_link: str) 
 def log_draft_sent(db: Session, user_id: int, deal_id: int, note: str | None = None) -> dict:
     """Step 4: Manually log that a draft (or revised draft) was sent to the brand."""
     deal = _get_deal_entity(db, user_id, deal_id)
-    if deal.status not in ("links_ready", "draft_sent", "revision_needed"):
-        raise ValueError("Deal must be in Links ready, Draft sent, or Revision needed before marking a draft as sent.")
-    if not any((deal.draft_due_date, deal.feedback_due_date, deal.posting_due_date)):
-        raise ValueError("Set at least one deadline before marking the draft as sent.")
-    if not (deal.platforms and all(bool(p.destination_url) for p in deal.platforms)):
-        raise ValueError("Add a destination URL for every platform before marking the draft as sent.")
-    if not deal.draft_link:
-        raise ValueError("Attach a draft link before marking the draft as sent to the brand.")
+    block_reason = _draft_send_block_reason(deal)
+    if block_reason:
+        raise ValueError(block_reason)
     if not deal.brand_review_token:
         deal.brand_review_token = generate_brand_review_token()
 

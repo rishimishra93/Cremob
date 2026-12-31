@@ -125,6 +125,9 @@ class DealResponse(BaseModel):
     notes: str | None
     all_platforms_have_links: bool
     all_platforms_posted: bool
+    can_send_draft: bool
+    draft_send_block_reason: str | None
+    can_edit_draft_link: bool
     created_at: datetime
     updated_at: datetime
     platforms: list[DealPlatformResponse]

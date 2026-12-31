@@ -122,7 +122,7 @@ The app must be easy to migrate to React or Next.js later:
 
 ### Brand Review Link Rules
 - `attach_draft_link` validates the draft URL (http/https only), stores `deals.draft_link`, and generates `brand_review_token` immediately if missing. Updating the draft link keeps the same token/link, and is rejected once the deal is `approved`, `posted`, or `payment_sent`.
-- `log_draft_sent` is allowed only from `links_ready`, `draft_sent`, or `revision_needed`. It requires at least one deadline, a destination URL on every platform, and a draft link.
+- `log_draft_sent` is allowed only from `links_ready`, `draft_sent`, or `revision_needed`. It requires at least one deadline, a destination URL on every platform, and a draft link. `serialize_deal` exposes `can_send_draft`, `draft_send_block_reason`, and `can_edit_draft_link` so the deal card shows only actions the service allows; after approval the draft link is read-only.
 - `/b/{token}` and `/api/brand/{token}*` are token-guarded and do **not** require the creator session. `record_brand_decision` only accepts decisions while the deal is `draft_sent`.
 - `record_brand_decision` returns the brand-safe review dict (`get_brand_review`), and `POST /api/brand/{token}/decision` uses `response_model=BrandReviewResponse`. It never returns `DealResponse` or exposes `amount`, `notes`, `payment_status`, or platform promo codes.
 
@@ -136,7 +136,7 @@ Visiting `GET /r/{short_code}` calls `count_link_click(db, short_code)`, which:
    - `utm_campaign=cremob_<deal_id>_<brand_slug>`
 4. Redirects (HTTP 307) to the resulting URL.
 
-A platform's `short_code` is created once with its first destination URL and is never deleted or regenerated. `set_platform_link_and_code` allows clearing `destination_url` only while `live_post_url` is empty; after a live post URL is saved, clearing it is rejected with 400.
+A platform's `short_code` is created once with its first destination URL and is never deleted or regenerated. `set_platform_link_and_code` rejects clearing `destination_url` once a `short_code` exists (400); changing to another valid URL still works and keeps the same `short_code`, and promo code editing still works.
 
 ## Pages (Phase 1)
 1. **Login** (`/login`)
