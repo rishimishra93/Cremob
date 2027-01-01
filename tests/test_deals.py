@@ -1,12 +1,22 @@
+import os
+import subprocess
+import sys
+from datetime import timezone
+from decimal import Decimal
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import Numeric, create_engine, event, inspect
 from sqlalchemy.orm import sessionmaker
 
 from app import models  # noqa: F401
+from app.config import DATABASE_URL
 from app.database import Base, get_db
+from conftest import assert_safe_test_database
 from app.main import app
 from app.models import Deal
 from app.services.auth_service import register_creator
@@ -14,21 +24,29 @@ from app.services.auth_service import register_creator
 
 @pytest.fixture()
 def test_env(tmp_path):
-    """Create a fresh isolated SQLite DB for every test so cremob.db is never touched."""
-    db_file = tmp_path / "test_cremob.db"
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
+    """Create a fresh isolated DB for every test so cremob.db or real data is never touched."""
+    if os.getenv("TEST_DATABASE_URL"):
+        # Postgres test DB: rebuild from migrations before each test.
+        engine = create_engine(assert_safe_test_database(DATABASE_URL))
+        alembic_cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+        command.downgrade(alembic_cfg, "base")
+        command.upgrade(alembic_cfg, "head")
+    else:
+        db_file = tmp_path / "test_cremob.db"
+        engine = create_engine(
+            f"sqlite:///{db_file}",
+            connect_args={"check_same_thread": False},
+        )
 
-    @event.listens_for(engine, "connect")
-    def _enable_fk(dbapi_connection, _connection_record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+        @event.listens_for(engine, "connect")
+        def _enable_fk(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(bind=engine)
 
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
 
     def _override_get_db():
         db = TestingSessionLocal()
@@ -828,3 +846,135 @@ def test_deal_card_hides_draft_send_when_not_ready_and_locks_after_approval(test
     assert "https://drive.example/d1" in page.text
     assert "Update draft link" not in page.text
     assert 'name="draft_link"' not in page.text
+
+
+def _assert_utc_iso(value: str) -> None:
+    assert value.endswith(("+00:00", "Z"))
+
+
+def test_amount_and_utc_datetimes_roundtrip(test_env):
+    client, session_factory = test_env
+    me = _create_and_login(client, session_factory)
+    db = session_factory()
+    try:
+        assert me.created_at.tzinfo == timezone.utc
+    finally:
+        db.close()
+    _assert_utc_iso(client.get("/api/auth/me").json()["created_at"])
+
+    amount_type = Deal.__table__.c.amount.type
+    assert isinstance(amount_type, Numeric)
+    assert (amount_type.precision, amount_type.scale) == (12, 2)
+
+    created = client.post(
+        "/api/deals",
+        json={"brand_name": "Amount Check", "platforms": ["youtube"], "amount": "50000.50"},
+    ).json()
+    assert Decimal(created["amount"]) == Decimal("50000.50")
+    assert created["formatted_amount"] == "INR 50,000.50"
+    _assert_utc_iso(created["created_at"])
+    _assert_utc_iso(created["updated_at"])
+
+    deal_id = created["id"]
+    platform_id = created["platforms"][0]["id"]
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example"},
+    )
+    token = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft"},
+    ).json()["brand_review_token"]
+    client.post(f"/api/deals/{deal_id}/draft/send", json={})
+    client.post(f"/api/brand/{token}/decision", json={"approved": True})
+    posted = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/post",
+        json={"live_post_url": "https://youtube.com/watch?v=abc"},
+    ).json()
+
+    # Every datetime exposed by the app is UTC-aware on both SQLite and Postgres.
+    _assert_utc_iso(posted["platforms"][0]["posted_at"])
+    for ev in posted["draft_events"]:
+        _assert_utc_iso(ev["created_at"])
+
+    db = session_factory()
+    try:
+        deal = db.query(Deal).filter(Deal.id == deal_id).one()
+        assert isinstance(deal.amount, Decimal)
+        assert deal.amount == Decimal("50000.50")
+        assert deal.created_at.tzinfo == timezone.utc
+        assert deal.updated_at.tzinfo == timezone.utc
+        assert deal.platforms[0].posted_at.tzinfo == timezone.utc
+        assert deal.draft_events[0].created_at.tzinfo == timezone.utc
+    finally:
+        db.close()
+
+
+def test_postgres_money_and_timestamptz_ddl():
+    """Offline migration SQL for Postgres keeps NUMERIC(12,2) and TIMESTAMPTZ."""
+    project_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["SECRET_KEY"] = "test-secret-key-for-pytest-only"
+    env["DATABASE_URL"] = "postgresql+psycopg://u:p@example.invalid/test_cremob_ddl"
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "NUMERIC(12, 2)" in result.stdout
+    assert result.stdout.count("TIMESTAMP WITH TIME ZONE") == 5
+    for table in ("users", "deals", "deal_platforms", "draft_events"):
+        assert f"CREATE TABLE {table}" in result.stdout
+
+
+def test_migrations_create_all_tables(tmp_path):
+    """Applying Alembic migrations to an empty DB creates all four tables."""
+    project_root = Path(__file__).resolve().parent.parent
+    empty_db = tmp_path / "test_empty_migrated.db"
+    env = dict(os.environ)
+    env["SECRET_KEY"] = "test-secret-key-for-pytest-only"
+    env["DATABASE_URL"] = f"sqlite:///{empty_db}"
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    engine = create_engine(f"sqlite:///{empty_db}")
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert {"users", "deals", "deal_platforms", "draft_events", "alembic_version"} <= tables
+        assert any(ix["name"] == "uq_deal_platform" for ix in inspect(engine).get_unique_constraints("deal_platforms"))
+    finally:
+        engine.dispose()
+
+    # In Postgres test mode, the current engine was also built by the migrations.
+    if os.getenv("TEST_DATABASE_URL"):
+        from app.database import engine as current_engine
+
+        assert {"users", "deals", "deal_platforms", "draft_events"} <= set(
+            inspect(current_engine).get_table_names()
+        )
+
+
+def test_test_database_url_guard_rejects_non_test_name():
+    project_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["SECRET_KEY"] = "test-secret-key-for-pytest-only"
+    env["TEST_DATABASE_URL"] = "postgresql+psycopg://u:p@example.invalid/cremob_production"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "must contain 'test'" in (result.stdout + result.stderr)

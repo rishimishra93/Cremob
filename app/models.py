@@ -13,6 +13,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
 
 from app.config import DEFAULT_CURRENCY
 from app.database import Base
@@ -39,6 +40,32 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class UTCDateTime(TypeDecorator):
+    """Return timezone-aware UTC datetimes on both SQLite and Postgres.
+
+    SQLite strips timezone info on DateTime(timezone=True); Postgres returns an
+    aware datetime in the connection's timezone. Normalizing here keeps both
+    databases consistent for templates and JSON responses.
+    """
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def process_result_value(self, value: datetime | None, dialect):
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
 class User(Base):
     """Single creator account now; kept separate so manager roles can be added later."""
 
@@ -48,7 +75,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     display_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     deals: Mapped[list["Deal"]] = relationship("Deal", back_populates="user")
 
@@ -78,9 +105,9 @@ class Deal(Base):
     payment_status: Mapped[str] = mapped_column(String(20), default="not_sent", nullable=False)
 
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
     )
 
     user: Mapped["User"] = relationship("User", back_populates="deals")
@@ -116,7 +143,7 @@ class DealPlatform(Base):
 
     # Step 6: live post
     live_post_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
-    posted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    posted_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     # Diagram step 7 (optional, entered by hand)
     views: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -134,6 +161,6 @@ class DraftEvent(Base):
     deal_id: Mapped[int] = mapped_column(ForeignKey("deals.id", ondelete="CASCADE"), nullable=False, index=True)
     event_type: Mapped[str] = mapped_column(String(30), nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     deal: Mapped["Deal"] = relationship("Deal", back_populates="draft_events")
