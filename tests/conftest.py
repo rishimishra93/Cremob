@@ -19,9 +19,17 @@ def assert_safe_test_database(url: str) -> str:
     return url
 
 
-if TEST_DATABASE_URL:
-    from app.config import normalize_database_url
+def _normalize_database_url(url: str) -> str:
+    """Rewrite Neon/Heroku-style Postgres URLs to SQLAlchemy's psycopg 3 dialect."""
+    clean = (url or "").strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if clean.lower().startswith(prefix):
+            return "postgresql+psycopg://" + clean[len(prefix):]
+    return clean
 
-    TEST_DATABASE_URL = normalize_database_url(assert_safe_test_database(TEST_DATABASE_URL))
+
+if TEST_DATABASE_URL:
+    TEST_DATABASE_URL = _normalize_database_url(assert_safe_test_database(TEST_DATABASE_URL))
     # Alembic's env.py reads DATABASE_URL from app/config.py, so point it at the test DB.
+    # Set this before importing app.config, because app.config reads DATABASE_URL at import time.
     os.environ["DATABASE_URL"] = TEST_DATABASE_URL

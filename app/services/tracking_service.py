@@ -12,12 +12,17 @@ from app.models import Deal, DealPlatform
 _SHORT_CODE_ALPHABET = string.ascii_lowercase + string.digits
 
 
+MAX_URL_LENGTH = 2048
+
+
 def validate_http_url(url: str) -> str:
     """Allow only http:// and https:// URLs with a valid hostname."""
     cleaned = url.strip()
     parts = urlsplit(cleaned)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError("URL must start with http:// or https:// and include a valid domain.")
+    if len(cleaned) > MAX_URL_LENGTH:
+        raise ValueError(f"URL must be {MAX_URL_LENGTH} characters or fewer.")
     return cleaned
 
 

@@ -183,7 +183,8 @@ d:\Cremob\
 │       └── style.css
 ├── scripts/
 │   ├── __init__.py
-│   └── create_creator.py    # CLI script (hidden password prompt, hash only)
+│   ├── create_creator.py    # CLI script (hidden password prompt, hash only)
+│   └── copy_sqlite_to_postgres.py  # One-time SQLite -> Postgres copy (keeps IDs/tokens/hashes)
 ├── tests/
 │   ├── conftest.py          # TEST_DATABASE_URL guard + test-only SECRET_KEY
 │   └── test_deals.py
@@ -212,8 +213,9 @@ d:\Cremob\
 - App startup fails with a clear error if `SECRET_KEY` is missing, the default, or the `.env.example` placeholder. Set a long random `SECRET_KEY` in `.env`/environment (see `README.md`).
 - Pytest sets a test-only `SECRET_KEY` via `tests/conftest.py`.
 - `DATABASE_URL` in `.env`/environment selects the database; `postgres://` and `postgresql://` prefixes are normalized to `postgresql+psycopg://`. Never log, print, or commit `DATABASE_URL` or paste it into chat.
-- Schema comes only from Alembic migrations (`alembic upgrade head`); never call `Base.metadata.create_all` or add startup DDL in `app/main.py` or `scripts/create_creator.py`.
+- Schema comes only from Alembic migrations (`alembic upgrade head`); never call `Base.metadata.create_all` or add startup DDL in `app/main.py` or `scripts/create_creator.py`. For an existing SQLite DB that already has all current columns, run `alembic stamp head` once (do not `upgrade head` against that SQLite DB). Use Neon's **direct (non-pooler)** URL for migrations and the one-time data copy.
 - Datetimes are stored as `TIMESTAMP WITH TIME ZONE` and returned UTC-aware on both SQLite and Postgres (`UTCDateTime` in `app/models.py`, UTC session timezone for Postgres); money stays `Numeric(12, 2)`.
+- `scripts/copy_sqlite_to_postgres.py` copies an existing SQLite DB into a fresh migrated Postgres target (`python -m scripts.copy_sqlite_to_postgres path/to/cremob.db`); it never modifies the source, refuses non-empty targets/missing source columns, copies in FK order, keeps IDs/tokens/password hashes, treats naive datetimes as UTC, and resets Postgres ID sequences in one transaction.
 - `TEST_DATABASE_URL` runs the same test suite against Postgres; tests refuse any database whose name does not contain `test`.
 - Deployment env vars: `DATABASE_URL`, `SECRET_KEY`, `BASE_URL`, `COOKIE_SECURE=true`; verify Neon backups / point-in-time restore are enabled (see `README.md`).
 - Keep commits/changes scoped to the current build step and tell the user how to run and test each step before moving on.

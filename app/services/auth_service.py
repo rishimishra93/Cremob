@@ -28,8 +28,12 @@ def register_creator(db: Session, email: str, password: str, display_name: str) 
 
     if not normalized_email or "@" not in normalized_email:
         raise ValueError("Please enter a valid email address.")
+    if len(normalized_email) > 255:
+        raise ValueError("Email must be 255 characters or fewer.")
     if not clean_name:
         raise ValueError("Display name is required.")
+    if len(clean_name) > 120:
+        raise ValueError("Display name must be 120 characters or fewer.")
     if len(password) < 8:
         raise ValueError("Password must be at least 8 characters.")
 
