@@ -9,8 +9,10 @@ Uses a hidden password prompt and stores only the bcrypt hash.
 import getpass
 import sys
 
-from app import models  # noqa: F401 - ensures models are registered on Base.metadata
-from app.database import Base, SessionLocal, engine, ensure_deal_columns
+from sqlalchemy import inspect
+from sqlalchemy.exc import OperationalError
+
+from app.database import SessionLocal, engine
 from app.services.auth_service import register_creator
 
 
@@ -23,9 +25,15 @@ def _prompt_password(prompt: str) -> str:
 
 
 def main() -> int:
-    # Make sure tables and newer columns exist even if the web server hasn't been started yet.
-    Base.metadata.create_all(bind=engine)
-    ensure_deal_columns()
+    try:
+        tables_ready = inspect(engine).has_table("users")
+    except OperationalError:
+        print("Error: Cannot connect to the database. Check DATABASE_URL in .env.")
+        return 1
+    if not tables_ready:
+        print("Error: Database tables are missing. Run migrations first:")
+        print("    alembic upgrade head")
+        return 1
 
     print("Create cremob creator account")
     print("-" * 32)

@@ -252,6 +252,8 @@ def create_deal(
     clean_brand = brand_name.strip()
     if not clean_brand:
         raise ValueError("Brand name is required.")
+    if len(clean_brand) > 200:
+        raise ValueError("Brand name must be 200 characters or fewer.")
 
     unique_platforms: list[str] = []
     for raw_platform in platforms:
@@ -272,6 +274,10 @@ def create_deal(
     if not decimal_amount.is_finite():
         raise ValueError("Amount must be a finite number.")
 
+    max_amount = Decimal("9999999999.99")
+    if abs(decimal_amount) > max_amount:
+        raise ValueError("Amount must be 9999999999.99 or less.")
+
     try:
         decimal_amount = decimal_amount.quantize(Decimal("0.01"))
     except (InvalidOperation, ValueError):
@@ -279,6 +285,8 @@ def create_deal(
 
     if decimal_amount <= 0:
         raise ValueError("Amount must be greater than zero.")
+    if decimal_amount > max_amount:
+        raise ValueError("Amount must be 9999999999.99 or less.")
 
     clean_currency = (currency or DEFAULT_CURRENCY).strip().upper()
     if len(clean_currency) != 3 or not clean_currency.isalpha():
@@ -367,6 +375,8 @@ def set_platform_link_and_code(
         platform.destination_url = None
 
     clean_code = promo_code.strip() if promo_code and promo_code.strip() else None
+    if clean_code and len(clean_code) > 100:
+        raise ValueError("Promo code must be 100 characters or fewer.")
     platform.promo_code = clean_code
 
     all_have_links = bool(deal.platforms) and all(bool(p.destination_url) for p in deal.platforms)
@@ -506,8 +516,13 @@ def update_manual_metrics(
     retention_pct: float | None,
 ) -> dict:
     """Diagram step 7 (optional): Enter views and retention % manually for a platform."""
-    if views is not None and views < 0:
-        raise ValueError("Views cannot be negative.")
+    if views is not None:
+        if not isinstance(views, int) or isinstance(views, bool):
+            raise ValueError("Views must be a whole number.")
+        if views < 0:
+            raise ValueError("Views cannot be negative.")
+        if views > 2_147_483_647:
+            raise ValueError("Views must be 2147483647 or fewer.")
     if retention_pct is not None and not (0 <= retention_pct <= 100):
         raise ValueError("Retention % must be between 0 and 100.")
 

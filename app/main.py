@@ -1,4 +1,3 @@
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI
@@ -7,23 +6,14 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
-from app import models  # noqa: F401 - ensures models are registered on Base.metadata
 from app.config import COOKIE_SECURE, SECRET_KEY
-from app.database import Base, engine, ensure_deal_columns, get_db
+from app.database import get_db
 from app.routes import api, pages, redirect
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Create SQLite tables automatically on startup if they don't exist yet.
-    Base.metadata.create_all(bind=engine)
-    ensure_deal_columns()
-    yield
-
-
-app = FastAPI(title="cremob", lifespan=lifespan)
+app = FastAPI(title="cremob")
 
 # Signed HTTP-only session cookie (works for Jinja2/HTMX now and React later via credentials: "include").
 app.add_middleware(

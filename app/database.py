@@ -3,15 +3,25 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from app.config import DATABASE_URL
 
-# SQLite needs check_same_thread=False because FastAPI can handle
-# requests across multiple threads.
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+# SQLite needs check_same_thread=False because FastAPI can handle requests across
+# multiple threads. Postgres uses UTC session time so TIMESTAMPTZ values come back
+# in UTC regardless of the server's timezone setting.
+connect_args = (
+    {"check_same_thread": False} if IS_SQLITE else {"options": "-c timezone=UTC"}
+)
+
+# pool_pre_ping avoids stale connections on hosted Postgres (e.g. Neon) that closes idle ones.
+engine = create_engine(
+    DATABASE_URL,
+    connect_args=connect_args,
+    pool_pre_ping=not IS_SQLITE,
+)
 
 
-# Turn on foreign key enforcement for SQLite so cascade deletes work.
-if DATABASE_URL.startswith("sqlite"):
+# SQLite-specific: turn on foreign key enforcement so cascade deletes work.
+if IS_SQLITE:
     @event.listens_for(engine, "connect")
     def _enable_sqlite_foreign_keys(dbapi_connection, connection_record):
         cursor = dbapi_connection.cursor()
@@ -24,22 +34,6 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 class Base(DeclarativeBase):
     pass
-
-
-def ensure_deal_columns():
-    """Add newer deal columns to an existing SQLite DB created by an earlier version."""
-    if not DATABASE_URL.startswith("sqlite"):
-        return
-    with engine.begin() as conn:
-        columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(deals)")}
-        if "draft_link" not in columns:
-            conn.exec_driver_sql("ALTER TABLE deals ADD COLUMN draft_link VARCHAR(2048)")
-        if "brand_review_token" not in columns:
-            conn.exec_driver_sql("ALTER TABLE deals ADD COLUMN brand_review_token VARCHAR(64)")
-            conn.exec_driver_sql(
-                "CREATE UNIQUE INDEX IF NOT EXISTS ix_deals_brand_review_token "
-                "ON deals (brand_review_token)"
-            )
 
 
 def get_db():

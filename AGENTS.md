@@ -32,7 +32,7 @@ Context file for AI agents and developers working on **cremob**. Keep this file 
 
 ## Tech Stack
 - **Backend**: FastAPI (Python)
-- **Database**: SQLite (`cremob.db`) with SQLAlchemy 2.x
+- **Database**: PostgreSQL (Neon) with SQLAlchemy 2.x; SQLite (`cremob.db`) still works for local dev and tests. Schema is managed by Alembic migrations only.
 - **UI**: Jinja2 templates + HTMX served by FastAPI (no separate frontend framework in Phase 1)
 - **Auth**: Signed HTTP-only session cookie (`SessionMiddleware` / `itsdangerous`) + `bcrypt` password hashing. Works for Jinja2/HTMX now and React/Next.js later via `credentials: "include"`.
 - **Creator Account**: Created exclusively via a CLI script (`python -m scripts.create_creator`) that prompts for the password using `getpass.getpass()` and stores only the hash. **Never add a `/setup` route.**
@@ -149,9 +149,13 @@ A platform's `short_code` is created once with its first destination URL and is 
 ```text
 d:\Cremob\
 ├── AGENTS.md
+├── alembic.ini              # Alembic config (URL comes from app/config.py)
+├── migrations/
+│   ├── env.py               # Reads DATABASE_URL from app/config.py
+│   └── versions/            # Initial schema for users, deals, deal_platforms, draft_events
 ├── app/
 │   ├── __init__.py
-│   ├── main.py              # FastAPI app, middleware, routers, startup DB init
+│   ├── main.py              # FastAPI app, middleware, routers
 │   ├── config.py            # Simple settings loaded from env vars with defaults
 │   ├── database.py          # SQLAlchemy engine, SessionLocal, Base, get_db()
 │   ├── models.py            # User, Deal, DealPlatform, DraftEvent
@@ -179,13 +183,15 @@ d:\Cremob\
 │       └── style.css
 ├── scripts/
 │   ├── __init__.py
-│   └── create_creator.py    # CLI script (hidden password prompt, hash only)
+│   ├── create_creator.py    # CLI script (hidden password prompt, hash only)
+│   └── copy_sqlite_to_postgres.py  # One-time SQLite -> Postgres copy (keeps IDs/tokens/hashes)
 ├── tests/
+│   ├── conftest.py          # TEST_DATABASE_URL guard + test-only SECRET_KEY
 │   └── test_deals.py
 ├── requirements.txt
 ├── .env.example
 ├── .gitignore
-└── cremob.db                # Created automatically on startup (gitignored)
+└── cremob.db                # Optional SQLite local dev DB (gitignored)
 ```
 
 ## Build Order & Progress
@@ -196,6 +202,7 @@ d:\Cremob\
 - [x] **Step 5**: Deal card page & HTMX step-by-step workflow (`deal_detail.html` + `partials/`)
 - [x] **Step 6**: Automated smoke tests (`tests/test_deals.py`) & end-to-end verification
 - [x] **Step 7**: Draft-link gate & separate brand review link (`draft_link`, `brand_review_token`, `/b/{token}`, `brand_review.html`)
+- [x] **Step 8**: PostgreSQL (Neon) support, psycopg 3, Alembic initial migration, UTC datetime normalization, `TEST_DATABASE_URL` test mode, deployment docs
 
 ## Conventions
 - Platform environment: Windows (`PowerShell`).
@@ -205,4 +212,10 @@ d:\Cremob\
 - Never log, print, or store plaintext passwords or `SECRET_KEY` values in git.
 - App startup fails with a clear error if `SECRET_KEY` is missing, the default, or the `.env.example` placeholder. Set a long random `SECRET_KEY` in `.env`/environment (see `README.md`).
 - Pytest sets a test-only `SECRET_KEY` via `tests/conftest.py`.
+- `DATABASE_URL` in `.env`/environment selects the database; `postgres://` and `postgresql://` prefixes are normalized to `postgresql+psycopg://`. Never log, print, or commit `DATABASE_URL` or paste it into chat.
+- Schema comes only from Alembic migrations (`alembic upgrade head`); never call `Base.metadata.create_all` or add startup DDL in `app/main.py` or `scripts/create_creator.py`. For an existing SQLite DB that already has all current columns, run `alembic stamp head` once (do not `upgrade head` against that SQLite DB). Use Neon's **direct (non-pooler)** URL for migrations and the one-time data copy.
+- Datetimes are stored as `TIMESTAMP WITH TIME ZONE` and returned UTC-aware on both SQLite and Postgres (`UTCDateTime` in `app/models.py`, UTC session timezone for Postgres); money stays `Numeric(12, 2)`.
+- `scripts/copy_sqlite_to_postgres.py` copies an existing SQLite DB into a fresh migrated Postgres target (`python -m scripts.copy_sqlite_to_postgres path/to/cremob.db`); it never modifies the source, refuses non-empty targets/missing source columns, copies in FK order, keeps IDs/tokens/password hashes, treats naive datetimes as UTC, and resets Postgres ID sequences in one transaction.
+- `TEST_DATABASE_URL` runs the same test suite against Postgres; tests refuse any database whose name does not contain `test`.
+- Deployment env vars: `DATABASE_URL`, `SECRET_KEY`, `BASE_URL`, `COOKIE_SECURE=true`; verify Neon backups / point-in-time restore are enabled (see `README.md`).
 - Keep commits/changes scoped to the current build step and tell the user how to run and test each step before moving on.

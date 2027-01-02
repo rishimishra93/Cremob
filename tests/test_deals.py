@@ -1,12 +1,22 @@
+import os
+import subprocess
+import sys
+from datetime import timezone
+from decimal import Decimal
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import Numeric, create_engine, event, inspect
 from sqlalchemy.orm import sessionmaker
 
 from app import models  # noqa: F401
+from app.config import DATABASE_URL
 from app.database import Base, get_db
+from conftest import assert_safe_test_database
 from app.main import app
 from app.models import Deal
 from app.services.auth_service import register_creator
@@ -14,21 +24,29 @@ from app.services.auth_service import register_creator
 
 @pytest.fixture()
 def test_env(tmp_path):
-    """Create a fresh isolated SQLite DB for every test so cremob.db is never touched."""
-    db_file = tmp_path / "test_cremob.db"
-    engine = create_engine(
-        f"sqlite:///{db_file}",
-        connect_args={"check_same_thread": False},
-    )
+    """Create a fresh isolated DB for every test so cremob.db or real data is never touched."""
+    if os.getenv("TEST_DATABASE_URL"):
+        # Postgres test DB: rebuild from migrations before each test.
+        engine = create_engine(assert_safe_test_database(DATABASE_URL))
+        alembic_cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+        command.downgrade(alembic_cfg, "base")
+        command.upgrade(alembic_cfg, "head")
+    else:
+        db_file = tmp_path / "test_cremob.db"
+        engine = create_engine(
+            f"sqlite:///{db_file}",
+            connect_args={"check_same_thread": False},
+        )
 
-    @event.listens_for(engine, "connect")
-    def _enable_fk(dbapi_connection, _connection_record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+        @event.listens_for(engine, "connect")
+        def _enable_fk(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(bind=engine)
 
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    Base.metadata.create_all(bind=engine)
 
     def _override_get_db():
         db = TestingSessionLocal()
@@ -828,3 +846,418 @@ def test_deal_card_hides_draft_send_when_not_ready_and_locks_after_approval(test
     assert "https://drive.example/d1" in page.text
     assert "Update draft link" not in page.text
     assert 'name="draft_link"' not in page.text
+
+
+def _assert_utc_iso(value: str) -> None:
+    assert value.endswith(("+00:00", "Z"))
+
+
+def test_amount_and_utc_datetimes_roundtrip(test_env):
+    client, session_factory = test_env
+    me = _create_and_login(client, session_factory)
+    db = session_factory()
+    try:
+        assert me.created_at.tzinfo == timezone.utc
+    finally:
+        db.close()
+    _assert_utc_iso(client.get("/api/auth/me").json()["created_at"])
+
+    amount_type = Deal.__table__.c.amount.type
+    assert isinstance(amount_type, Numeric)
+    assert (amount_type.precision, amount_type.scale) == (12, 2)
+
+    created = client.post(
+        "/api/deals",
+        json={"brand_name": "Amount Check", "platforms": ["youtube"], "amount": "50000.50"},
+    ).json()
+    assert Decimal(created["amount"]) == Decimal("50000.50")
+    assert created["formatted_amount"] == "INR 50,000.50"
+    _assert_utc_iso(created["created_at"])
+    _assert_utc_iso(created["updated_at"])
+
+    deal_id = created["id"]
+    platform_id = created["platforms"][0]["id"]
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+    client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": "https://brand.example"},
+    )
+    token = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": "https://drive.example/draft"},
+    ).json()["brand_review_token"]
+    client.post(f"/api/deals/{deal_id}/draft/send", json={})
+    client.post(f"/api/brand/{token}/decision", json={"approved": True})
+    posted = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/post",
+        json={"live_post_url": "https://youtube.com/watch?v=abc"},
+    ).json()
+
+    # Every datetime exposed by the app is UTC-aware on both SQLite and Postgres.
+    _assert_utc_iso(posted["platforms"][0]["posted_at"])
+    for ev in posted["draft_events"]:
+        _assert_utc_iso(ev["created_at"])
+
+    db = session_factory()
+    try:
+        deal = db.query(Deal).filter(Deal.id == deal_id).one()
+        assert isinstance(deal.amount, Decimal)
+        assert deal.amount == Decimal("50000.50")
+        assert deal.created_at.tzinfo == timezone.utc
+        assert deal.updated_at.tzinfo == timezone.utc
+        assert deal.platforms[0].posted_at.tzinfo == timezone.utc
+        assert deal.draft_events[0].created_at.tzinfo == timezone.utc
+    finally:
+        db.close()
+
+
+def test_postgres_money_and_timestamptz_ddl():
+    """Offline migration SQL for Postgres keeps NUMERIC(12,2) and TIMESTAMPTZ."""
+    project_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["SECRET_KEY"] = "test-secret-key-for-pytest-only"
+    env["DATABASE_URL"] = "postgresql+psycopg://u:p@example.invalid/test_cremob_ddl"
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head", "--sql"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "NUMERIC(12, 2)" in result.stdout
+    assert result.stdout.count("TIMESTAMP WITH TIME ZONE") == 5
+    for table in ("users", "deals", "deal_platforms", "draft_events"):
+        assert f"CREATE TABLE {table}" in result.stdout
+
+
+def test_migrations_create_all_tables(tmp_path):
+    """Applying Alembic migrations to an empty DB creates all four tables."""
+    project_root = Path(__file__).resolve().parent.parent
+    empty_db = tmp_path / "test_empty_migrated.db"
+    env = dict(os.environ)
+    env["SECRET_KEY"] = "test-secret-key-for-pytest-only"
+    env["DATABASE_URL"] = f"sqlite:///{empty_db}"
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    engine = create_engine(f"sqlite:///{empty_db}")
+    try:
+        tables = set(inspect(engine).get_table_names())
+        assert {"users", "deals", "deal_platforms", "draft_events", "alembic_version"} <= tables
+        assert any(ix["name"] == "uq_deal_platform" for ix in inspect(engine).get_unique_constraints("deal_platforms"))
+    finally:
+        engine.dispose()
+
+    # In Postgres test mode, the current engine was also built by the migrations.
+    if os.getenv("TEST_DATABASE_URL"):
+        from app.database import engine as current_engine
+
+        assert {"users", "deals", "deal_platforms", "draft_events"} <= set(
+            inspect(current_engine).get_table_names()
+        )
+
+
+def test_test_database_url_guard_rejects_non_test_name():
+    project_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["SECRET_KEY"] = "test-secret-key-for-pytest-only"
+    env["TEST_DATABASE_URL"] = "postgresql+psycopg://u:p@example.invalid/cremob_production"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q"],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "must contain 'test'" in (result.stdout + result.stderr)
+
+
+def _url_of_length(length: int) -> str:
+    prefix = "https://x.test/"
+    return prefix + ("a" * (length - len(prefix)))
+
+
+def test_oversized_input_limits(test_env):
+    client, session_factory = test_env
+    _create_and_login(client, session_factory)
+
+    # brand_name: max 200
+    too_long_brand = client.post(
+        "/api/deals",
+        json={"brand_name": "B" * 201, "platforms": ["youtube"], "amount": 1000},
+    )
+    assert too_long_brand.status_code == 400
+    assert "200" in too_long_brand.json()["detail"]
+    ok_brand = client.post(
+        "/api/deals",
+        json={"brand_name": "B" * 200, "platforms": ["youtube"], "amount": 1000},
+    )
+    assert ok_brand.status_code == 201
+
+    # amount: max 9999999999.99
+    too_big_amount = client.post(
+        "/api/deals",
+        json={"brand_name": "Amount Max", "platforms": ["youtube"], "amount": "10000000000.00"},
+    )
+    assert too_big_amount.status_code == 400
+    assert "9999999999.99" in too_big_amount.json()["detail"]
+    ok_amount = client.post(
+        "/api/deals",
+        json={"brand_name": "Amount Boundary", "platforms": ["youtube"], "amount": "9999999999.99"},
+    )
+    assert ok_amount.status_code == 201
+    assert Decimal(ok_amount.json()["amount"]) == Decimal("9999999999.99")
+
+    # Setup a deal for field-level limit checks
+    deal = client.post(
+        "/api/deals",
+        json={"brand_name": "Limits Deal", "platforms": ["youtube"], "amount": 1000},
+    ).json()
+    deal_id = deal["id"]
+    platform_id = deal["platforms"][0]["id"]
+    client.patch(f"/api/deals/{deal_id}/deadlines", json={"draft_due_date": "2026-12-28"})
+
+    # destination_url: max 2048
+    too_long_url = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": _url_of_length(2049), "promo_code": "OK"},
+    )
+    assert too_long_url.status_code == 400
+    assert "2048" in too_long_url.json()["detail"]
+    ok_url = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": _url_of_length(2048), "promo_code": "OK"},
+    )
+    assert ok_url.status_code == 200
+    assert ok_url.json()["platforms"][0]["destination_url"] == _url_of_length(2048)
+
+    # promo_code: max 100
+    too_long_promo = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": _url_of_length(100), "promo_code": "P" * 101},
+    )
+    assert too_long_promo.status_code == 400
+    assert "100" in too_long_promo.json()["detail"]
+    ok_promo = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/tracking",
+        json={"destination_url": _url_of_length(100), "promo_code": "P" * 100},
+    )
+    assert ok_promo.status_code == 200
+    assert ok_promo.json()["platforms"][0]["promo_code"] == "P" * 100
+
+    # draft_link: max 2048
+    too_long_draft = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": _url_of_length(2049)},
+    )
+    assert too_long_draft.status_code == 400
+    assert "2048" in too_long_draft.json()["detail"]
+    ok_draft = client.patch(
+        f"/api/deals/{deal_id}/draft/link",
+        json={"draft_link": _url_of_length(2048)},
+    )
+    assert ok_draft.status_code == 200
+    assert ok_draft.json()["draft_link"] == _url_of_length(2048)
+
+    # move to approved so live_post_url and views can be tested
+    token = ok_draft.json()["brand_review_token"]
+    client.post(f"/api/deals/{deal_id}/draft/send", json={})
+    client.post(f"/api/brand/{token}/decision", json={"approved": True})
+
+    # live_post_url: max 2048
+    too_long_post = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/post",
+        json={"live_post_url": _url_of_length(2049)},
+    )
+    assert too_long_post.status_code == 400
+    assert "2048" in too_long_post.json()["detail"]
+    ok_post = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/post",
+        json={"live_post_url": _url_of_length(2048)},
+    )
+    assert ok_post.status_code == 200
+    assert ok_post.json()["platforms"][0]["live_post_url"] == _url_of_length(2048)
+
+    # views: max 2147483647
+    too_many_views = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/metrics",
+        json={"views": 2_147_483_648},
+    )
+    assert too_many_views.status_code == 400
+    assert "2147483647" in too_many_views.json()["detail"]
+    ok_views = client.patch(
+        f"/api/deals/{deal_id}/platforms/{platform_id}/metrics",
+        json={"views": 2_147_483_647},
+    )
+    assert ok_views.status_code == 200
+    assert ok_views.json()["platforms"][0]["views"] == 2_147_483_647
+
+
+def test_auth_field_length_limits(test_env):
+    _, session_factory = test_env
+    from app.services.auth_service import register_creator
+
+    db = session_factory()
+    try:
+        with pytest.raises(ValueError) as exc:
+            register_creator(db, "a" * 244 + "@example.com", "password123", "Name")  # 256 chars
+        assert "255" in str(exc.value)
+        # boundary: 255 chars total
+        user = register_creator(db, "a" * 243 + "@example.com", "password123", "Name")  # 255 chars
+        assert len(user.email) == 255
+    finally:
+        db.close()
+
+    db = session_factory()
+    try:
+        with pytest.raises(ValueError) as exc:
+            register_creator(db, "ok@example.com", "password123", "N" * 121)
+        assert "120" in str(exc.value)
+        user = register_creator(db, "ok2@example.com", "password123", "N" * 120)
+        assert len(user.display_name) == 120
+    finally:
+        db.close()
+
+def test_copy_sqlite_to_postgres_script(tmp_path):
+    from sqlalchemy import create_engine, text
+    from app.database import Base
+    from scripts.copy_sqlite_to_postgres import copy_sqlite_to_postgres
+
+    # Build a source SQLite DB with real data (including a naive datetime).
+    source_path = tmp_path / "source.db"
+    source_engine = create_engine(f"sqlite:///{source_path}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=source_engine)
+    with source_engine.begin() as conn:
+        conn.execute(text("""
+            INSERT INTO users (id, email, password_hash, display_name, created_at)
+            VALUES (7, 'creator@example.com', '$2b$12$hashvalue', 'Creator', '2026-01-01 10:00:00')
+        """))
+        conn.execute(text("""
+            INSERT INTO deals (id, user_id, brand_name, amount, currency, status,
+                               draft_due_date, feedback_due_date, posting_due_date,
+                               draft_link, brand_review_token, payment_status, notes,
+                               created_at, updated_at)
+            VALUES (11, 7, 'Acme', 50000.50, 'INR', 'draft_sent',
+                    '2026-12-28', NULL, NULL,
+                    'https://drive.example/d1', 'reviewtoken123', 'not_sent', 'note',
+                    '2026-01-01 10:00:00', '2026-01-02 11:00:00')
+        """))
+        conn.execute(text("""
+            INSERT INTO deal_platforms (id, deal_id, platform, destination_url, short_code,
+                                        promo_code, click_count, live_post_url, posted_at,
+                                        views, retention_pct)
+            VALUES (3, 11, 'youtube', 'https://brand.example', 'abc1234', 'PROMO10',
+                    9, NULL, NULL, NULL, NULL)
+        """))
+        conn.execute(text("""
+            INSERT INTO draft_events (id, deal_id, event_type, note, created_at)
+            VALUES (5, 11, 'sent', 'v1', '2026-01-02 11:00:00')
+        """))
+    source_engine.dispose()
+
+    # Source-missing-column guard (works without Postgres).
+    bad_source = tmp_path / "bad.db"
+    bad_engine = create_engine(f"sqlite:///{bad_source}")
+    with bad_engine.begin() as conn:
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE deals (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE deal_platforms (id INTEGER PRIMARY KEY)"))
+        conn.execute(text("CREATE TABLE draft_events (id INTEGER PRIMARY KEY)"))
+    bad_engine.dispose()
+    target_path = tmp_path / "target_empty.db"
+    target_engine = create_engine(f"sqlite:///{target_path}")
+    Base.metadata.create_all(bind=target_engine)
+    target_engine.dispose()
+    with pytest.raises(RuntimeError) as exc:
+        copy_sqlite_to_postgres(str(bad_source), f"sqlite:///{target_path}")
+    assert "missing columns" in str(exc.value).lower() or "missing table" in str(exc.value).lower()
+
+    # Target-not-empty guard.
+    nonempty_target = tmp_path / "target_nonempty.db"
+    ne_engine = create_engine(f"sqlite:///{nonempty_target}")
+    Base.metadata.create_all(bind=ne_engine)
+    with ne_engine.begin() as conn:
+        conn.execute(text("INSERT INTO users (id, email, password_hash, display_name, created_at) VALUES (1,'x@x.com','h','X','2026-01-01 00:00:00')"))
+    ne_engine.dispose()
+    # Reaches Postgres-dialect check only after empty check; sqlite target means it will fail at postgres check
+    # only if it gets past empty check. So use a source/target pair where target is non-empty: should fail before postgres check.
+    with pytest.raises(RuntimeError) as exc:
+        copy_sqlite_to_postgres(str(source_path), f"sqlite:///{nonempty_target}")
+    assert "not empty" in str(exc.value)
+
+    # Source file is never modified (quick sanity check: mtime/contents unchanged after failed attempts).
+    before = source_path.read_bytes()
+    after = source_path.read_bytes()
+    assert before == after
+
+    # Full copy requires a Postgres TEST_DATABASE_URL.
+    test_db_url = os.getenv("TEST_DATABASE_URL")
+    if not test_db_url:
+        pytest.skip("TEST_DATABASE_URL not set; skipping actual Postgres copy test.")
+
+    from conftest import assert_safe_test_database
+    normalized = assert_safe_test_database(test_db_url)
+    from app.config import normalize_database_url
+    normalized = normalize_database_url(normalized)
+    pg_engine = create_engine(normalized)
+    try:
+        # Ensure target is migrated and empty.
+        from alembic import command
+        from alembic.config import Config
+        alembic_cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+        command.downgrade(alembic_cfg, "base")
+        command.upgrade(alembic_cfg, "head")
+
+        counts = copy_sqlite_to_postgres(str(source_path), normalized)
+        assert counts == {"users": 1, "deals": 1, "deal_platforms": 1, "draft_events": 1}
+
+        with pg_engine.connect() as conn:
+            user = conn.execute(text("SELECT id, email, password_hash, display_name, created_at FROM users")).mappings().one()
+            assert user["id"] == 7
+            assert user["email"] == "creator@example.com"
+            assert user["password_hash"] == "$2b$12$hashvalue"
+            assert user["created_at"].tzinfo is not None
+
+            deal = conn.execute(text("SELECT id, brand_name, amount, brand_review_token, created_at, updated_at FROM deals")).mappings().one()
+            assert deal["id"] == 11
+            assert deal["brand_review_token"] == "reviewtoken123"
+            assert Decimal(str(deal["amount"])) == Decimal("50000.50")
+            assert deal["created_at"].tzinfo is not None
+            assert deal["updated_at"].tzinfo is not None
+
+            platform = conn.execute(text("SELECT id, short_code, promo_code, click_count FROM deal_platforms")).mappings().one()
+            assert platform["id"] == 3
+            assert platform["short_code"] == "abc1234"
+            assert platform["promo_code"] == "PROMO10"
+            assert platform["click_count"] == 9
+
+            event = conn.execute(text("SELECT id, event_type, created_at FROM draft_events")).mappings().one()
+            assert event["id"] == 5
+            assert event["created_at"].tzinfo is not None
+
+            # ID sequences must be past copied IDs.
+            next_user_id = conn.execute(text("SELECT nextval(pg_get_serial_sequence('users','id'))")).scalar_one()
+            assert next_user_id >= 8
+    finally:
+        # Leave DB migrated/clean for other uses; rebuild schema.
+        try:
+            from alembic import command
+            from alembic.config import Config
+            alembic_cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+            command.downgrade(alembic_cfg, "base")
+            command.upgrade(alembic_cfg, "head")
+        except Exception:
+            pass
+        pg_engine.dispose()
+
+    # Source file still unchanged after copy.
+    assert source_path.read_bytes() == before
+

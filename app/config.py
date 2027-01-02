@@ -3,7 +3,16 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./cremob.db")
+def normalize_database_url(url: str) -> str:
+    """Rewrite Neon/Heroku-style Postgres URLs to SQLAlchemy's psycopg 3 dialect."""
+    clean = (url or "").strip()
+    for prefix in ("postgres://", "postgresql://"):
+        if clean.lower().startswith(prefix):
+            return "postgresql+psycopg://" + clean[len(prefix):]
+    return clean
+
+
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./cremob.db"))
 
 _BAD_SECRET_KEYS = {
     "",
